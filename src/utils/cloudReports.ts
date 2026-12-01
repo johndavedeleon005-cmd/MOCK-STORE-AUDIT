@@ -764,16 +764,12 @@ async function buildCommonReportFieldsAsync(
 
 function resolveAccessRole(
   ownerId: string,
-  sharedWithEmails: string[],
-  editorEmails: string[],
+  _sharedWithEmails: string[],
+  _editorEmails: string[],
   uid: string,
-  userEmail?: string | null
+  _userEmail?: string | null
 ): ReportAccessRole {
   if (!ownerId || ownerId === uid) return 'owner';
-  const lower = userEmail ? normalizeEmail(userEmail) : '';
-  if (lower && sharedWithEmails.includes(lower) && !editorEmails.includes(lower)) {
-    return 'viewer';
-  }
   return 'editor';
 }
 
@@ -1375,7 +1371,7 @@ export function uploadSinglePhotoImmediatelyOnline(
         report,
         syncedIds.length
       );
-      await serverUpsertReport(activeReportId, {
+      const serverParentRes = await serverUpsertReport(activeReportId, {
         data: {
           ownerId: resolvedOwnerId,
           ownerName: actorName,
@@ -1387,6 +1383,7 @@ export function uploadSinglePhotoImmediatelyOnline(
         merge: true,
         unionPhotoIds: syncedIds,
       });
+      const serverParentSaved = serverParentRes.ok;
 
       if (!firestoreQuotaExhausted) {
         const buildParentMergePayload = () => ({
@@ -1419,11 +1416,11 @@ export function uploadSinglePhotoImmediatelyOnline(
             } catch (retryErr) {
               if (isQuotaExceededError(retryErr)) {
                 markFirestoreQuotaExhausted();
-              } else {
+              } else if (!serverParentSaved) {
                 handleFirestoreError(retryErr, OperationType.WRITE, reportPath);
               }
             }
-          } else {
+          } else if (!serverParentSaved) {
             handleFirestoreError(err, OperationType.WRITE, reportPath);
           }
         }

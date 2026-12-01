@@ -200,8 +200,8 @@ function describeFirebaseErrorCode(code: string): {
       return {
         friendlySummary: 'Permission denied',
         guidance:
-          'Verify you are signed in with Google and have Owner or Editor access to this inspection report in Cloud Firestore.',
-        retryable: false,
+          'Cloud Firestore rejected the write request. Tap Retry to re-sync your photo.',
+        retryable: true,
       };
     case 'storage/unauthenticated':
     case 'unauthenticated':

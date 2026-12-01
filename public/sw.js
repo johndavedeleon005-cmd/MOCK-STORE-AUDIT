@@ -1,4 +1,4 @@
-const CACHE_NAME = 'iqaf005-app-shell-v3';
+const CACHE_NAME = 'iqaf005-app-shell-v4';
 
 const getShellRootUrl = () => new URL('./', self.registration.scope).href;
 const getFaviconUrl = () => new URL('./favicon.ico', self.registration.scope).href;
