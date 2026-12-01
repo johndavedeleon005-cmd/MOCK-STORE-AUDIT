@@ -1083,7 +1083,7 @@ export function ReportsLibraryView({
                         onClick={() => void onDeleteCloudReport(item.id)}
                         className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
                         aria-label="Delete online report (requires PIN)"
-                        title="Delete online report (requires PIN JN - 1010)"
+                        title="Delete online report (requires account PIN JN - _ _ _ _)"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -1508,7 +1508,7 @@ export function ReportsLibraryView({
                         onClick={() => void onDeleteLocalReport(entry.id)}
                         className="p-1.5 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded-md transition-colors"
                         aria-label="Delete local snapshot (requires PIN)"
-                        title="Delete local snapshot (requires PIN JN - 1010)"
+                        title="Delete local snapshot (requires account PIN JN - _ _ _ _)"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>

@@ -182,7 +182,9 @@ import {
 import { ShareReportModal } from './components/ShareReportModal';
 import { SignaturePad } from './components/SignaturePad';
 import {
+  ACCOUNT_INSPECTOR_NAMES,
   type ActiveUserAccount,
+  getAccountInspectorName,
   logoutActiveAccount,
 } from './utils/accountAuth';
 import {
@@ -464,6 +466,93 @@ export default function App() {
     };
   };
 
+  const createBlankInspectionForAccount = useCallback(
+    (targetAccount?: ActiveUserAccount | null): InspectionReport => {
+      const fresh = createBlankInspection();
+      const autoInspectorName =
+        getAccountInspectorName(targetAccount ?? activeAccountRef.current) ||
+        userRef.current?.displayName ||
+        '';
+      if (autoInspectorName) {
+        fresh.meta.inspectedBy = autoInspectorName;
+        fresh.signOffs.performedBy.printedName = autoInspectorName;
+      }
+      return fresh;
+    },
+    []
+  );
+
+  // Automatically populate "Inspected By" (and "Performed By" printed name) from the signed-in LND / QA account
+  useEffect(() => {
+    if (!isHydrated || !activeAccount || isReadOnlyViewer) return;
+    const autoInspectorName = getAccountInspectorName(activeAccount);
+    if (!autoInspectorName) return;
+
+    const defaultAccountNames = new Set<string>(
+      Object.values(ACCOUNT_INSPECTOR_NAMES)
+    );
+
+    setReport((prev) => {
+      const currentInspectedBy = prev.meta.inspectedBy.trim();
+      const currentPerformedBy =
+        prev.signOffs.performedBy.printedName.trim();
+
+      const hasAnyResponses = Object.values(prev.responses).some(
+        (r) =>
+          Boolean(r.complied) ||
+          Boolean(r.deviation.trim()) ||
+          Boolean(r.correctiveAction.trim()) ||
+          r.photos.length > 0
+      );
+      const isSavedReport =
+        cloudReports.some((r) => r.id === prev.id) ||
+        sharedReports.some((r) => r.id === prev.id) ||
+        localReportsRef.current.some((r) => r.id === prev.id);
+      const isFreshBlankDraft = !hasAnyResponses && !isSavedReport;
+
+      const shouldUpdateInspectedBy =
+        !currentInspectedBy ||
+        (isFreshBlankDraft &&
+          defaultAccountNames.has(currentInspectedBy) &&
+          currentInspectedBy !== autoInspectorName);
+
+      const shouldUpdatePerformedBy =
+        !currentPerformedBy ||
+        (isFreshBlankDraft &&
+          !prev.signOffs.performedBy.signatureDataUrl &&
+          defaultAccountNames.has(currentPerformedBy) &&
+          currentPerformedBy !== autoInspectorName);
+
+      if (!shouldUpdateInspectedBy && !shouldUpdatePerformedBy) {
+        return prev;
+      }
+
+      const next: InspectionReport = {
+        ...prev,
+        meta: shouldUpdateInspectedBy
+          ? { ...prev.meta, inspectedBy: autoInspectorName }
+          : prev.meta,
+        signOffs: shouldUpdatePerformedBy
+          ? {
+              ...prev.signOffs,
+              performedBy: {
+                ...prev.signOffs.performedBy,
+                printedName: autoInspectorName,
+              },
+            }
+          : prev.signOffs,
+      };
+      reportRef.current = next;
+      return next;
+    });
+  }, [
+    activeAccount,
+    isHydrated,
+    isReadOnlyViewer,
+    cloudReports,
+    sharedReports,
+  ]);
+
   const clearUrlShareParams = () => {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
@@ -512,7 +601,7 @@ export default function App() {
         userRef.current?.displayName ||
         userRef.current?.email ||
         targetReport.meta.inspectedBy ||
-        activeAccountRef.current?.username ||
+        getAccountInspectorName(activeAccountRef.current) ||
         'Inspector';
       const defaultActionLabel =
         actionType === 'manual_save'
@@ -918,7 +1007,7 @@ export default function App() {
   const activeInspectorDisplayName =
     user?.displayName ||
     report.meta.inspectedBy.trim() ||
-    activeAccount?.username ||
+    getAccountInspectorName(activeAccount) ||
     user?.email ||
     'Inspector';
   useEffect(() => {
@@ -1264,7 +1353,7 @@ export default function App() {
       activeUser?.displayName ||
       activeUser?.email ||
       snapshot.meta.inspectedBy ||
-      activeAccountRef.current?.username ||
+      getAccountInspectorName(activeAccountRef.current) ||
       'Inspector';
 
     const dirtySnap: ReportDirtyDelta = {
@@ -2033,7 +2122,7 @@ export default function App() {
               activeUser?.displayName ||
               activeUser?.email ||
               snapshotReport.meta.inspectedBy ||
-              activeAccountRef.current?.username ||
+              getAccountInspectorName(activeAccountRef.current) ||
               'Inspector',
           }
         );
@@ -2493,7 +2582,7 @@ export default function App() {
                 activeUser?.displayName ||
                 activeUser?.email ||
                 targetLocalReport.meta.inspectedBy ||
-                activeAccountRef.current?.username ||
+                getAccountInspectorName(activeAccountRef.current) ||
                 'Inspector',
             }
           );
@@ -2671,7 +2760,7 @@ export default function App() {
     requestPinConfirmation({
       title: 'Remove Photo from Checklist Item',
       description:
-        'Enter the security PIN (JN - 1010) to remove this photo from the checklist form. A separate protected copy will remain safely archived in your Photo Vault.',
+        'Enter your account security PIN (JN - _ _ _ _) to remove this photo from the checklist form. A separate protected copy will remain safely archived in your Photo Vault.',
       helperNote: `Item #${itemNumber}: ${itemDef?.text ?? ''}${
         targetPhoto?.fileName ? ` (${targetPhoto.fileName})` : ''
       }`,
@@ -2809,7 +2898,7 @@ export default function App() {
     requestPinConfirmation({
       title: 'Permanently Delete Photo from Vault',
       description:
-        'Enter the security PIN (JN - 1010) to permanently delete this photo from the Photo Vault and any checklist item it is attached to.',
+        'Enter your account security PIN (JN - _ _ _ _) to permanently delete this photo from the Photo Vault and any checklist item it is attached to.',
       helperNote: `Item #${record.itemNumber} (${record.storeLocation || 'Untitled Store'}) · ${record.fileName || record.id}`,
       confirmButtonLabel: 'Delete Permanently',
       onConfirm: async () => {
@@ -2918,7 +3007,7 @@ export default function App() {
           editableRecords.length === 1 ? 'Photo' : 'Photos'
         } from Vault`,
         description:
-          'Enter the security PIN (JN - 1010) to permanently delete the selected photos from the Photo Vault, device storage, and cloud storage.',
+          'Enter your account security PIN (JN - _ _ _ _) to permanently delete the selected photos from the Photo Vault, device storage, and cloud storage.',
         helperNote: `${editableRecords.length} selected photo ${
           editableRecords.length === 1 ? 'proof' : 'proofs'
         }`,
@@ -3318,7 +3407,7 @@ export default function App() {
         user?.displayName ||
         user?.email ||
         snapshot.meta.inspectedBy ||
-        activeAccount?.username ||
+        getAccountInspectorName(activeAccount) ||
         'Inspector';
       const nextSyncVersion = (collab?.syncVersion ?? 0) + 1;
       const {
@@ -3505,7 +3594,7 @@ export default function App() {
         user?.displayName ||
         user?.email ||
         loaded.report.meta.inspectedBy ||
-        activeAccount?.username ||
+        getAccountInspectorName(activeAccount) ||
         'Inspector';
       const nextReportSequence = computeNextBranchReportSequence(
         loaded.report.meta.storeLocation,
@@ -3542,7 +3631,7 @@ export default function App() {
         user?.displayName ||
         user?.email ||
         report.meta.inspectedBy ||
-        activeAccount?.username ||
+        getAccountInspectorName(activeAccount) ||
         'Inspector';
       const nextReportSequence = computeNextBranchReportSequence(
         report.meta.storeLocation,
@@ -3580,7 +3669,7 @@ export default function App() {
     try {
       await leaveSharedReportOnline(user.email, reportId);
       if (report.id === reportId) {
-        setReport(createBlankInspection());
+        setReport(createBlankInspectionForAccount());
         setActiveCollaboration(null);
         setHasUnsavedCloudChanges(false);
         setLastSyncedAt(null);
@@ -3626,7 +3715,7 @@ export default function App() {
         user?.displayName ||
         user?.email ||
         entry.meta.inspectedBy ||
-        activeAccount?.username ||
+        getAccountInspectorName(activeAccount) ||
         'Inspector';
       const { report: savedOnline, failedPhotoCount } = await saveReportOnline(
         effectiveUid,
@@ -3827,7 +3916,7 @@ export default function App() {
     requestPinConfirmation({
       title: 'Delete Online Checklist Report',
       description:
-        'Enter the security PIN (JN - 1010) to delete this checklist report. All photos uploaded with this checklist will remain safely archived in your separate Photo Vault.',
+        'Enter your account security PIN (JN - _ _ _ _) to delete this checklist report. All photos uploaded with this checklist will remain safely archived in your separate Photo Vault.',
       helperNote: label,
       confirmButtonLabel: 'Delete Checklist Report',
       onConfirm: async () => {
@@ -3838,7 +3927,7 @@ export default function App() {
           fetchedPhotoCountsRef.current.delete(reportId);
           setLocalReports((prev) => prev.filter((r) => r.id !== reportId));
           if (reportRef.current.id === reportId) {
-            setReport(createBlankInspection());
+            setReport(createBlankInspectionForAccount());
             setActiveCollaboration(null);
             setHasUnsavedCloudChanges(false);
             setLastSyncedAt(null);
@@ -3866,7 +3955,7 @@ export default function App() {
     requestPinConfirmation({
       title: 'Delete Local Checklist Snapshot',
       description:
-        'Enter the security PIN (JN - 1010) to remove this local checklist snapshot. Photos remain safely stored in your Photo Vault.',
+        'Enter your account security PIN (JN - _ _ _ _) to remove this local checklist snapshot. Photos remain safely stored in your Photo Vault.',
       helperNote: label,
       confirmButtonLabel: 'Delete Local Snapshot',
       onConfirm: async () => {
@@ -3879,7 +3968,7 @@ export default function App() {
             !sharedReports.some((r) => r.id === id)
           ) {
             setCustomBranchForReportId(null);
-            setReport(createBlankInspection());
+            setReport(createBlankInspectionForAccount());
             setActiveCollaboration(null);
             setHasUnsavedCloudChanges(false);
             setLastSyncedAt(null);
@@ -3900,12 +3989,12 @@ export default function App() {
     requestPinConfirmation({
       title: 'Discard Current Checklist Draft',
       description:
-        'Enter the security PIN (JN - 1010) to discard the current unsaved checklist draft. Any photos already captured remain safe in your Photo Vault.',
+        'Enter your account security PIN (JN - _ _ _ _) to discard the current unsaved checklist draft. Any photos already captured remain safe in your Photo Vault.',
       helperNote: `${report.meta.storeLocation || 'Untitled Store Inspection'} (${report.meta.dateOfInspection || 'Draft'})`,
       confirmButtonLabel: 'Discard Draft',
       onConfirm: () => {
         setCustomBranchForReportId(null);
-        setReport(createBlankInspection());
+        setReport(createBlankInspectionForAccount());
         setActiveCollaboration(null);
         setHasUnsavedCloudChanges(false);
         setLastSyncedAt(null);
@@ -4267,12 +4356,8 @@ export default function App() {
   };
 
   const handleCreateBlankForBranch = (branchName?: string) => {
-    const fresh = createBlankInspection();
+    const fresh = createBlankInspectionForAccount();
     const cleanedBranch = branchName?.trim() || '';
-    if (user?.displayName) {
-      fresh.meta.inspectedBy = user.displayName;
-      fresh.signOffs.performedBy.printedName = user.displayName;
-    }
     if (cleanedBranch) {
       fresh.meta.storeLocation = cleanedBranch;
       fresh.meta.reportSequence = computeNextBranchReportSequence(
@@ -4590,8 +4675,10 @@ export default function App() {
               <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-900 text-white font-mono text-[10px] font-bold tracking-wide">
                 {activeAccount?.username || 'USER'}
               </span>
-              <span className="text-[11px] font-medium text-slate-600 truncate">
-                {activeAccount?.department || 'Signed In'}
+              <span className="text-[11px] font-semibold text-slate-800 truncate">
+                {getAccountInspectorName(activeAccount) ||
+                  activeAccount?.department ||
+                  'Signed In'}
               </span>
             </div>
           </div>
@@ -5897,6 +5984,12 @@ export default function App() {
                       placeholder="Inspector full name"
                       className="w-full h-10 px-3 text-sm bg-white border border-slate-300 rounded-md text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-red-700/20 focus:border-red-700"
                     />
+                    {activeAccount && (
+                      <span className="mt-1 block text-[11px] text-slate-500 truncate">
+                        Auto-assigned ({activeAccount.username}):{' '}
+                        {getAccountInspectorName(activeAccount)}
+                      </span>
+                    )}
                   </label>
 
                   <label className="block lg:col-span-3">

@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { FORM_DOCUMENTATION_NO, FORM_REVISION_NO } from '../data/checklistData';
 import {
+  ACCOUNT_INSPECTOR_NAMES,
   type AccountUsername,
   type ActiveUserAccount,
   loginWithUsernameAndPin,
@@ -28,9 +29,18 @@ const PIN_LENGTH = 4;
 const ACCOUNT_PRESETS: Array<{
   username: AccountUsername;
   department: string;
+  inspectorName: string;
 }> = [
-  { username: 'LND', department: 'Learning & Development' },
-  { username: 'QA', department: 'Quality Assurance' },
+  {
+    username: 'LND',
+    department: 'Learning & Development',
+    inspectorName: ACCOUNT_INSPECTOR_NAMES.LND,
+  },
+  {
+    username: 'QA',
+    department: 'Quality Assurance',
+    inspectorName: ACCOUNT_INSPECTOR_NAMES.QA,
+  },
 ];
 
 interface PinCodeGateScreenProps {
@@ -308,7 +318,10 @@ export function PinCodeGateScreen({ onUnlock }: PinCodeGateScreenProps) {
                       <div className="font-mono text-xs font-bold tracking-wide">
                         {preset.username}
                       </div>
-                      <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                      <div className="text-[11px] font-medium text-slate-800 truncate mt-0.5">
+                        {preset.inspectorName}
+                      </div>
+                      <div className="text-[10px] text-slate-500 truncate">
                         {preset.department}
                       </div>
                     </button>

@@ -1113,7 +1113,7 @@ export function PhotoVaultView({
                         onClick={() => onDeleteStoredPhoto(rec)}
                         className="p-1 text-slate-400 hover:text-red-700 hover:bg-red-50 rounded transition-colors"
                         aria-label="Permanently delete photo from vault (requires PIN)"
-                        title="Permanently delete from Photo Vault (requires PIN JN - 1010)"
+                        title="Permanently delete from Photo Vault (requires account PIN JN - _ _ _ _)"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
