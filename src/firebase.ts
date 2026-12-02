@@ -69,6 +69,7 @@ export const db = (() => {
 })();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope(GMAIL_SEND_SCOPE);
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Keep Gmail OAuth access token strictly in memory (never in localStorage/sessionStorage)
@@ -391,11 +392,13 @@ export async function connectGmailForSending(forceAccountSelect = false): Promis
 }> {
   const provider = new GoogleAuthProvider();
   provider.addScope(GMAIL_SEND_SCOPE);
-  const params: Record<string, string> = {
-    prompt: forceAccountSelect ? 'select_account consent' : 'consent',
-  };
-  if (!forceAccountSelect && auth.currentUser?.email) {
+  const params: Record<string, string> = {};
+  if (forceAccountSelect) {
+    params.prompt = 'select_account';
+  } else if (auth.currentUser?.email) {
     params.login_hint = auth.currentUser.email;
+  } else {
+    params.prompt = 'select_account';
   }
   provider.setCustomParameters(params);
 

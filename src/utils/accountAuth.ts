@@ -40,6 +40,36 @@ export function getAuthBearerToken(): string | null {
   return inMemoryAuthToken;
 }
 
+export function getActiveAccount(): ActiveUserAccount | null {
+  return inMemoryActiveAccount;
+}
+
+/**
+ * Resolves the display name of the person currently handling the signed-in account
+ * (e.g. LND -> "John Dave B. De Leon, FSCO", QA -> "Celine Joy Sanchez, FSCO").
+ * Never uses `report.meta.inspectedBy`, ensuring real-time sync and history
+ * always attribute changes to the active account holder.
+ */
+export function resolveCurrentAccountActorName(
+  account?: ActiveUserAccount | null,
+  fallbackUser?: { displayName?: string | null; email?: string | null } | null
+): string {
+  const resolvedAccount = account ?? inMemoryActiveAccount;
+  const accountInspector = getAccountInspectorName(resolvedAccount).trim();
+  if (accountInspector) {
+    return accountInspector;
+  }
+  const userLabel = (
+    fallbackUser?.displayName ||
+    fallbackUser?.email ||
+    ''
+  ).trim();
+  if (userLabel) {
+    return userLabel;
+  }
+  return 'Inspector';
+}
+
 export function clearAuthBearerToken(): void {
   inMemoryAuthToken = null;
   inMemoryActiveAccount = null;

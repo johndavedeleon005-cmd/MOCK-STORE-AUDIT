@@ -121,7 +121,8 @@ export function ReportPreview({
       const sApplicable = sYes + sNo;
       const score =
         sApplicable > 0 ? Math.round((sYes / sApplicable) * 100) : null;
-      const tenPointScore = score !== null ? Math.round(score / 10) : null;
+      const tenPointScore =
+        score !== null ? Number((score / 10).toFixed(1)) : null;
       return {
         code: section.code,
         title: section.title,
@@ -150,7 +151,7 @@ export function ReportPreview({
     const complianceRate =
       applicable > 0 ? Math.round((yes / applicable) * 100) : null;
     const tenPointScore =
-      complianceRate !== null ? Math.round(complianceRate / 10) : null;
+      complianceRate !== null ? Number((complianceRate / 10).toFixed(1)) : null;
     return {
       yes,
       no,

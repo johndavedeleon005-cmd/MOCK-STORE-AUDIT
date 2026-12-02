@@ -43,6 +43,7 @@ import {
   ensureSafeSignatureDataUrl,
   MAX_FIRESTORE_PHOTO_DATAURL_CHARS,
 } from './imageUtils';
+import { resolveCurrentAccountActorName } from './accountAuth';
 import { realtimeSync } from './realtimeSync';
 
 export interface CloudReportSummary {
@@ -316,7 +317,7 @@ async function serverUpsertPhotos(
         body: JSON.stringify({
           photos,
           sessionId: CLIENT_SESSION_ID,
-          editorName: editorName || 'Inspector',
+          editorName: editorName || resolveCurrentAccountActorName(),
         }),
       }
     );
@@ -347,7 +348,7 @@ async function serverDeletePhotos(
           photoIds,
           deleteFromVault,
           sessionId: CLIENT_SESSION_ID,
-          editorName: editorName || 'Inspector',
+          editorName: editorName || resolveCurrentAccountActorName(),
         }),
       }
     );
@@ -1189,12 +1190,21 @@ export function subscribeToActiveReport(
   // Instant WebSocket delta and state sync for the active report
   const unsubWsDelta = realtimeSync.subscribeReportDelta((ev) => {
     if (cancelled || ev.reportId !== safeReportId) return;
-    const summary = mapDocToSummary(safeReportId, ev.data, uid, userEmail);
-    const collaboration = mapDocToCollaboration(ev.data, uid, userEmail);
+    const rawWithEditor: Record<string, unknown> = {
+      ...ev.data,
+      lastEditedByName:
+        (typeof ev.editorName === 'string' && ev.editorName.trim()) ||
+        ev.data.lastEditedByName,
+      lastEditedBySessionId:
+        (typeof ev.sessionId === 'string' && ev.sessionId.trim()) ||
+        ev.data.lastEditedBySessionId,
+    };
+    const summary = mapDocToSummary(safeReportId, rawWithEditor, uid, userEmail);
+    const collaboration = mapDocToCollaboration(rawWithEditor, uid, userEmail);
     onUpdate({
       summary,
       collaboration,
-      rawData: ev.data,
+      rawData: rawWithEditor,
       hasPendingWrites: false,
     });
   });
@@ -1319,7 +1329,7 @@ export function uploadSinglePhotoImmediatelyOnline(
   const safeReportId = sanitizeId(report.id, 'insp');
   const expectedOwnerId = options?.reportOwnerId || uid;
   const actorName = clampString(
-    options?.actorName || report.meta.inspectedBy || 'Inspector',
+    options?.actorName || resolveCurrentAccountActorName(),
     160
   );
 
@@ -1528,9 +1538,12 @@ export function uploadSinglePhotoImmediatelyOnline(
         stats: liveStats,
         lastEditedByUid: uid,
         lastEditedByName: actorName,
+        lastEditedBySessionId: CLIENT_SESSION_ID,
       },
       merge: true,
       unionPhotoIds: [safePhotoId],
+      sessionId: CLIENT_SESSION_ID,
+      editorName: actorName,
     });
 
     if (!firestoreQuotaExhausted) {
@@ -1544,6 +1557,7 @@ export function uploadSinglePhotoImmediatelyOnline(
               photoIds: arrayUnion(safePhotoId),
               lastEditedByUid: uid,
               lastEditedByName: actorName,
+              lastEditedBySessionId: CLIENT_SESSION_ID,
               updatedAt: serverTimestamp(),
             },
             { merge: true }
@@ -1786,7 +1800,7 @@ export function autosaveReportDocumentOnline(
   const safeReportId = sanitizeId(report.id, 'insp');
   const isOwner = options?.isOwner ?? true;
   const actorName = clampString(
-    options?.actorName || report.meta.inspectedBy || 'Inspector',
+    options?.actorName || resolveCurrentAccountActorName(),
     160
   );
   const nextSyncVersion = clampSyncVersion(options?.nextSyncVersion ?? 1);
@@ -1995,7 +2009,7 @@ export function saveReportOnline(
   const safeReportId = sanitizeId(report.id, 'insp');
   const expectedOwnerId = options?.reportOwnerId || uid;
   const actorName = clampString(
-    options?.actorName || report.meta.inspectedBy || 'Inspector',
+    options?.actorName || resolveCurrentAccountActorName(),
     160
   );
   const nextSyncVersion = clampSyncVersion(options?.nextSyncVersion ?? 1);
@@ -3655,7 +3669,8 @@ export function applyRemotePhotosEventToReport(
 }
 
 /**
- * Saves a ChecklistHistoryEntry online to `/api/cloud/reports/:reportId/history`.
+ * Saves a ChecklistHistoryEntry online to both `/api/cloud/reports/:reportId/history`
+ * and Firestore `reports/{reportId}/history/{historyId}`.
  * Strips base64 photo dataUrl strings from the history snapshot payload (keeping photo IDs & captions
  * which rehydrate from the Photo Vault) so history writes are lightweight and fast.
  */
@@ -3663,6 +3678,7 @@ export async function saveChecklistHistoryOnline(
   entry: ChecklistHistoryEntry
 ): Promise<boolean> {
   const safeReportId = sanitizeId(entry.reportId, 'insp');
+  const safeEntryId = sanitizeId(entry.id, 'hist');
   const compactResponses: Record<string, unknown> = {};
   for (const item of ALL_CHECKLIST_ITEMS) {
     const r = entry.snapshot.responses[item.number] ?? createEmptyResponse();
@@ -3671,17 +3687,43 @@ export async function saveChecklistHistoryOnline(
       deviation: clampString(r.deviation, 2000),
       correctiveAction: clampString(r.correctiveAction, 2000),
       photoIds: r.photos.map((p) => sanitizeId(p.id, 'ph')),
+      photoCaptions: Object.fromEntries(
+        r.photos.map((p) => [
+          sanitizeId(p.id, 'ph'),
+          clampString(p.caption || '', 500),
+        ])
+      ),
+    };
+  }
+
+  const signOffRoles: SignOffRoleKey[] = [
+    'performedBy',
+    'acknowledgedBy',
+    'notedBy',
+    'reviewedBy',
+    'approvedBy',
+  ];
+  const snapshotSignOffs: Record<string, unknown> = {};
+  for (const rk of signOffRoles) {
+    const s = entry.snapshot.signOffs?.[rk];
+    snapshotSignOffs[rk] = {
+      printedName: clampString(s?.printedName ?? '', 160),
+      date: clampString(s?.date ?? '', 20),
+      hasSignature: Boolean(s?.signatureDataUrl),
     };
   }
 
   const payloadEntry = {
-    id: sanitizeId(entry.id, 'hist'),
+    id: safeEntryId,
     reportId: safeReportId,
     syncVersion: entry.syncVersion,
     savedAtIso: entry.savedAtIso,
-    actorName: clampString(entry.actorName, 160),
+    actorName: clampString(
+      entry.actorName || resolveCurrentAccountActorName(),
+      160
+    ),
     actionLabel: clampString(entry.actionLabel, 160),
-    changeSummary: clampString(entry.changeSummary, 400),
+    changeSummary: clampString(entry.changeSummary, 500),
     stats: {
       answered: entry.stats.answered,
       yes: entry.stats.yes,
@@ -3704,8 +3746,10 @@ export async function saveChecklistHistoryOnline(
       inspectedBy: clampString(entry.snapshot.meta.inspectedBy, 160),
     },
     snapshotResponses: compactResponses,
+    snapshotSignOffs,
   };
 
+  let serverOk = false;
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(safeReportId)}/history`,
@@ -3715,10 +3759,148 @@ export async function saveChecklistHistoryOnline(
         body: JSON.stringify({ entry: payloadEntry }),
       }
     );
-    return res.ok;
+    serverOk = res.ok;
   } catch {
-    return false;
+    // Offline or static host fallback
   }
+
+  let firestoreOk = false;
+  if (!firestoreQuotaExhausted) {
+    try {
+      const histRef = doc(db, 'reports', safeReportId, 'history', safeEntryId);
+      await withFirestoreTimeout(
+        setDoc(histRef, payloadEntry, { merge: true }),
+        15000,
+        'Save checklist history'
+      );
+      firestoreOk = true;
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExhausted();
+      }
+    }
+  }
+
+  return serverOk || firestoreOk;
+}
+
+function mapRawHistoryRecordToEntry(
+  raw: Record<string, unknown>,
+  safeReportId: string,
+  photoById: Map<string, StoredPhotoRecord>,
+  fallbackSignOffs: InspectionReport['signOffs']
+): ChecklistHistoryEntry {
+  const statsRaw = (raw.stats ?? {}) as Record<string, unknown>;
+  const metaRaw = (raw.snapshotMeta ?? {}) as Record<string, unknown>;
+  const respRaw = (raw.snapshotResponses ?? {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
+  const signOffsRaw = (raw.snapshotSignOffs ?? {}) as Record<
+    string,
+    Record<string, unknown>
+  >;
+
+  const responses: Record<number, ItemResponse> = {};
+  for (const item of ALL_CHECKLIST_ITEMS) {
+    const itemObj = respRaw[String(item.number)];
+    const photoIds = Array.isArray(itemObj?.photoIds)
+      ? (itemObj.photoIds as unknown[]).map(String)
+      : [];
+    const captionsMap =
+      itemObj?.photoCaptions && typeof itemObj.photoCaptions === 'object'
+        ? (itemObj.photoCaptions as Record<string, unknown>)
+        : {};
+    const rehydratedPhotos: PhotoProof[] = [];
+    for (const pid of photoIds) {
+      const matched = photoById.get(pid);
+      const captionOverride =
+        typeof captionsMap[pid] === 'string'
+          ? String(captionsMap[pid])
+          : matched?.caption ?? '';
+      if (matched) {
+        rehydratedPhotos.push({
+          id: matched.id,
+          dataUrl: matched.dataUrl,
+          caption: captionOverride,
+          capturedAt: matched.capturedAt,
+          fileName: matched.fileName,
+          uploadState: 'synced',
+        });
+      }
+    }
+    responses[item.number] = {
+      complied: sanitizeComplied(itemObj?.complied),
+      deviation: String(itemObj?.deviation ?? ''),
+      correctiveAction: String(itemObj?.correctiveAction ?? ''),
+      photos: rehydratedPhotos,
+    };
+  }
+
+  const signOffRoles: SignOffRoleKey[] = [
+    'performedBy',
+    'acknowledgedBy',
+    'notedBy',
+    'reviewedBy',
+    'approvedBy',
+  ];
+  const mergedSignOffs: InspectionReport['signOffs'] = {
+    ...fallbackSignOffs,
+  };
+  for (const rk of signOffRoles) {
+    const rawRole = signOffsRaw[rk];
+    if (rawRole && typeof rawRole === 'object') {
+      const fb = fallbackSignOffs[rk];
+      mergedSignOffs[rk] = {
+        printedName:
+          typeof rawRole.printedName === 'string'
+            ? rawRole.printedName
+            : fb.printedName,
+        date: typeof rawRole.date === 'string' ? rawRole.date : fb.date,
+        signatureDataUrl:
+          rawRole.hasSignature === false ? null : fb.signatureDataUrl,
+      };
+    }
+  }
+
+  const rateVal = Number(statsRaw.complianceRate ?? -1);
+  const savedAtIso = String(raw.savedAtIso ?? new Date().toISOString());
+
+  return {
+    id: String(raw.id ?? `hist-${Date.now()}`),
+    reportId: safeReportId,
+    syncVersion: clampSyncVersion(Number(raw.syncVersion ?? 1)),
+    savedAtIso,
+    actorName: String(raw.actorName ?? 'Inspector'),
+    actionLabel: String(raw.actionLabel ?? 'Saved snapshot'),
+    changeSummary: String(raw.changeSummary ?? 'Checklist snapshot saved'),
+    stats: {
+      answered: Number(statsRaw.answered ?? 0),
+      yes: Number(statsRaw.yes ?? 0),
+      no: Number(statsRaw.no ?? 0),
+      na: Number(statsRaw.na ?? 0),
+      photoCount: Number(statsRaw.photoCount ?? 0),
+      complianceRate: rateVal >= 0 && rateVal <= 100 ? rateVal : null,
+    },
+    snapshot: {
+      id: safeReportId,
+      updatedAt: savedAtIso,
+      meta: {
+        documentationNo: String(
+          metaRaw.documentationNo ?? FORM_DOCUMENTATION_NO
+        ),
+        revisionNo: String(metaRaw.revisionNo ?? FORM_REVISION_NO),
+        dateOfInspection: String(metaRaw.dateOfInspection ?? ''),
+        storeLocation: String(metaRaw.storeLocation ?? ''),
+        reportSequence: parseOptionalSequence(metaRaw.reportSequence),
+        timeOfInspection: String(metaRaw.timeOfInspection ?? ''),
+        timeOfInspectionEnded: String(metaRaw.timeOfInspectionEnded ?? ''),
+        inspectedBy: String(metaRaw.inspectedBy ?? ''),
+      },
+      responses,
+      signOffs: mergedSignOffs,
+    },
+  };
 }
 
 export async function loadChecklistHistoryOnline(
@@ -3727,93 +3909,60 @@ export async function loadChecklistHistoryOnline(
   fallbackSignOffs: InspectionReport['signOffs']
 ): Promise<ChecklistHistoryEntry[]> {
   const safeReportId = sanitizeId(reportId, 'insp');
+  const photoById = new Map(vaultPhotos.map((p) => [p.id, p]));
+  const byId = new Map<string, ChecklistHistoryEntry>();
+
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(safeReportId)}/history`
     );
-    if (!res.ok) return [];
-    const json = (await res.json()) as {
-      history?: Array<Record<string, unknown>>;
-    };
-    const rawList = Array.isArray(json.history) ? json.history : [];
-    const photoById = new Map(vaultPhotos.map((p) => [p.id, p]));
-
-    return rawList.map((raw): ChecklistHistoryEntry => {
-      const statsRaw = (raw.stats ?? {}) as Record<string, unknown>;
-      const metaRaw = (raw.snapshotMeta ?? {}) as Record<string, unknown>;
-      const respRaw = (raw.snapshotResponses ?? {}) as Record<
-        string,
-        Record<string, unknown>
-      >;
-
-      const responses: Record<number, ItemResponse> = {};
-      for (const item of ALL_CHECKLIST_ITEMS) {
-        const itemObj = respRaw[String(item.number)];
-        const photoIds = Array.isArray(itemObj?.photoIds)
-          ? (itemObj.photoIds as unknown[]).map(String)
-          : [];
-        const rehydratedPhotos: PhotoProof[] = [];
-        for (const pid of photoIds) {
-          const matched = photoById.get(pid);
-          if (matched) {
-            rehydratedPhotos.push({
-              id: matched.id,
-              dataUrl: matched.dataUrl,
-              caption: matched.caption,
-              capturedAt: matched.capturedAt,
-              fileName: matched.fileName,
-              uploadState: 'synced',
-            });
-          }
-        }
-        responses[item.number] = {
-          complied: sanitizeComplied(itemObj?.complied),
-          deviation: String(itemObj?.deviation ?? ''),
-          correctiveAction: String(itemObj?.correctiveAction ?? ''),
-          photos: rehydratedPhotos,
-        };
-      }
-
-      const rateVal = Number(statsRaw.complianceRate ?? -1);
-      const savedAtIso = String(raw.savedAtIso ?? new Date().toISOString());
-
-      return {
-        id: String(raw.id ?? `hist-${Date.now()}`),
-        reportId: safeReportId,
-        syncVersion: clampSyncVersion(Number(raw.syncVersion ?? 1)),
-        savedAtIso,
-        actorName: String(raw.actorName ?? 'Inspector'),
-        actionLabel: String(raw.actionLabel ?? 'Saved snapshot'),
-        changeSummary: String(raw.changeSummary ?? 'Checklist snapshot saved'),
-        stats: {
-          answered: Number(statsRaw.answered ?? 0),
-          yes: Number(statsRaw.yes ?? 0),
-          no: Number(statsRaw.no ?? 0),
-          na: Number(statsRaw.na ?? 0),
-          photoCount: Number(statsRaw.photoCount ?? 0),
-          complianceRate: rateVal >= 0 && rateVal <= 100 ? rateVal : null,
-        },
-        snapshot: {
-          id: safeReportId,
-          updatedAt: savedAtIso,
-          meta: {
-            documentationNo: String(
-              metaRaw.documentationNo ?? FORM_DOCUMENTATION_NO
-            ),
-            revisionNo: String(metaRaw.revisionNo ?? FORM_REVISION_NO),
-            dateOfInspection: String(metaRaw.dateOfInspection ?? ''),
-            storeLocation: String(metaRaw.storeLocation ?? ''),
-            reportSequence: parseOptionalSequence(metaRaw.reportSequence),
-            timeOfInspection: String(metaRaw.timeOfInspection ?? ''),
-            timeOfInspectionEnded: String(metaRaw.timeOfInspectionEnded ?? ''),
-            inspectedBy: String(metaRaw.inspectedBy ?? ''),
-          },
-          responses,
-          signOffs: fallbackSignOffs,
-        },
+    if (res.ok) {
+      const json = (await res.json()) as {
+        history?: Array<Record<string, unknown>>;
       };
-    });
+      const rawList = Array.isArray(json.history) ? json.history : [];
+      for (const raw of rawList) {
+        const entry = mapRawHistoryRecordToEntry(
+          raw,
+          safeReportId,
+          photoById,
+          fallbackSignOffs
+        );
+        byId.set(entry.id, entry);
+      }
+    }
   } catch {
-    return [];
+    // Offline or static host fallback
   }
+
+  if (!firestoreQuotaExhausted) {
+    try {
+      const colRef = collection(db, 'reports', safeReportId, 'history');
+      const snap = await withFirestoreTimeout(
+        getDocs(colRef),
+        12000,
+        'Load checklist history'
+      );
+      for (const docSnap of snap.docs) {
+        const raw = docSnap.data() as Record<string, unknown>;
+        const entry = mapRawHistoryRecordToEntry(
+          { ...raw, id: raw.id || docSnap.id },
+          safeReportId,
+          photoById,
+          fallbackSignOffs
+        );
+        byId.set(entry.id, entry);
+      }
+    } catch (err) {
+      if (isQuotaExceededError(err)) {
+        markFirestoreQuotaExhausted();
+      }
+    }
+  }
+
+  return Array.from(byId.values()).sort(
+    (a, b) =>
+      (b.savedAtIso || '').localeCompare(a.savedAtIso || '') ||
+      b.syncVersion - a.syncVersion
+  );
 }

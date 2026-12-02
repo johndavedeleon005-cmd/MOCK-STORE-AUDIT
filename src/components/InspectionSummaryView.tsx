@@ -139,7 +139,8 @@ export function InspectionSummaryView({
 
       const applicable = sYes + sNo;
       const score = applicable > 0 ? Math.round((sYes / applicable) * 100) : null;
-      const tenPointScore = score !== null ? Math.round(score / 10) : null;
+      const tenPointScore =
+        score !== null ? Number((score / 10).toFixed(1)) : null;
 
       return {
         code: section.code,
@@ -170,7 +171,7 @@ export function InspectionSummaryView({
     const complianceRate =
       applicable > 0 ? Math.round((yes / applicable) * 100) : null;
     const tenPointScore =
-      complianceRate !== null ? Math.round(complianceRate / 10) : null;
+      complianceRate !== null ? Number((complianceRate / 10).toFixed(1)) : null;
     const progressRate = Math.round((answered / TOTAL_ITEMS_COUNT) * 100);
 
     return {
@@ -409,8 +410,8 @@ export function InspectionSummaryView({
           </div>
           <div className="mt-1 text-xs text-slate-500 tabular-nums">
             {summary.complianceRate !== null
-              ? `${summary.complianceRate}% rounded to 10pt scale`
-              : '100% rating rounded to 10pt'}
+              ? `${summary.complianceRate}% converted to 10pt scale`
+              : '100% rating converted to 10pt'}
           </div>
         </div>
 

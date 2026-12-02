@@ -140,6 +140,7 @@ import {
   deleteSavedReportFromDb,
   deleteStoredPhotoFromDb,
   extractPhotoRecordsFromReport,
+  hasReportMeaningfulDifference,
   isLocalStorageQuotaError,
   loadActiveDraftFromDb,
   loadAllStoredPhotosFromDb,
@@ -186,6 +187,7 @@ import {
   type ActiveUserAccount,
   getAccountInspectorName,
   logoutActiveAccount,
+  resolveCurrentAccountActorName,
 } from './utils/accountAuth';
 import {
   type AppShellDetectionSnapshot,
@@ -250,7 +252,7 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const publicInspectorId = useMemo(() => getOrCreatePublicInspectorId(), []);
-  const effectiveUid = user?.uid || activeAccount?.uid || publicInspectorId;
+  const effectiveUid = activeAccount?.uid || user?.uid || publicInspectorId;
   const [cloudReports, setCloudReports] = useState<CloudReportSummary[]>([]);
   const [sharedReports, setSharedReports] = useState<CloudReportSummary[]>([]);
   const [activeCollaboration, setActiveCollaboration] =
@@ -584,25 +586,31 @@ export default function App() {
       options?: {
         actionLabel?: string;
         changeSummary?: string;
+        actorName?: string;
         force?: boolean;
       }
     ): Promise<ChecklistHistoryEntry | null> => {
       const cleanId = sanitizeId(targetReport.id, 'insp');
       const nowMs = Date.now();
-      const prevTs = lastHistorySavedAtRef.current.get(cleanId) ?? 0;
+      const previousReport = lastHistorySnapshotRef.current.get(cleanId) ?? null;
 
-      // Throttle routine autosave history entries to at most once every 20 seconds unless forced
-      if (actionType === 'autosave' && !options?.force && nowMs - prevTs < 20_000) {
+      // For automatic change tracking, skip only if there is no meaningful difference from the previous snapshot
+      if (
+        actionType === 'autosave' &&
+        !options?.force &&
+        previousReport &&
+        !hasReportMeaningfulDifference(targetReport, previousReport)
+      ) {
         return null;
       }
 
-      const previousReport = lastHistorySnapshotRef.current.get(cleanId) ?? null;
+      // Update baseline synchronously so concurrent local/cloud save triggers never duplicate the same change
+      lastHistorySavedAtRef.current.set(cleanId, nowMs);
+      lastHistorySnapshotRef.current.set(cleanId, targetReport);
+
       const actorName =
-        userRef.current?.displayName ||
-        userRef.current?.email ||
-        targetReport.meta.inspectedBy ||
-        getAccountInspectorName(activeAccountRef.current) ||
-        'Inspector';
+        options?.actorName?.trim() ||
+        resolveCurrentAccountActorName(activeAccountRef.current, userRef.current);
       const defaultActionLabel =
         actionType === 'manual_save'
           ? 'Saved Online'
@@ -610,7 +618,7 @@ export default function App() {
             ? 'Manual Checkpoint'
             : actionType === 'restore'
               ? 'Restored Version'
-              : 'Real-Time Auto-Save';
+              : 'Live Change Recorded';
       const nextSyncVer =
         (activeCollaborationRef.current?.syncVersion ?? 0) + 1;
 
@@ -624,9 +632,6 @@ export default function App() {
       const entry: ChecklistHistoryEntry = options?.changeSummary
         ? { ...builtEntry, changeSummary: options.changeSummary }
         : builtEntry;
-
-      lastHistorySavedAtRef.current.set(cleanId, nowMs);
-      lastHistorySnapshotRef.current.set(cleanId, targetReport);
 
       await Promise.allSettled([
         saveChecklistHistoryEntryToDb(entry),
@@ -886,6 +891,10 @@ export default function App() {
           );
           if (cancelled) return;
           if (loaded) {
+            lastHistorySnapshotRef.current.set(
+              sanitizeId(loaded.report.id, 'insp'),
+              loaded.report
+            );
             setReport(loaded.report);
             setActiveCollaboration(loaded.collaboration);
             setHasUnsavedCloudChanges(false);
@@ -966,6 +975,7 @@ export default function App() {
       const { merged, changed, affectedItemNumbers } =
         applyRemotePhotosEventToReport(reportRef.current, ev);
       if (changed) {
+        lastHistorySnapshotRef.current.set(safeCurrentId, merged);
         reportRef.current = merged;
         setReport(merged);
         setLastSyncedAt(ev.updatedAt || new Date().toISOString());
@@ -1004,12 +1014,10 @@ export default function App() {
   }, [report.id]);
 
   // Join the active inspection report WebSocket room for live multi-inspector presence & deltas
-  const activeInspectorDisplayName =
-    user?.displayName ||
-    report.meta.inspectedBy.trim() ||
-    getAccountInspectorName(activeAccount) ||
-    user?.email ||
-    'Inspector';
+  const activeInspectorDisplayName = resolveCurrentAccountActorName(
+    activeAccount,
+    user
+  );
   useEffect(() => {
     if (!authReady) return;
     const safeId = sanitizeId(report.id, 'insp');
@@ -1075,6 +1083,10 @@ export default function App() {
             dirtyFieldsRef.current
           );
           if (liveChanged) {
+            lastHistorySnapshotRef.current.set(
+              sanitizeId(mergedLive.id, 'insp'),
+              mergedLive
+            );
             reportRef.current = mergedLive;
             setReport(mergedLive);
             const updatedIso = mergedLive.updatedAt || new Date().toISOString();
@@ -1201,6 +1213,7 @@ export default function App() {
         loadDraftSyncStateFromDb(),
       ]);
       if (cancelled) return;
+      lastHistorySnapshotRef.current.set(sanitizeId(draft.id, 'insp'), draft);
       setReport(draft);
       setLocalReports(history);
       setLocalPhotos(photos);
@@ -1234,6 +1247,7 @@ export default function App() {
   }, []);
 
   const flushLocalDraftNow = useCallback(async (targetReport: InspectionReport) => {
+    void recordChecklistHistorySnapshot(targetReport, 'autosave');
     try {
       const hasExistingSnapshot = localReportsRef.current.some(
         (r) => r.id === targetReport.id
@@ -1259,7 +1273,7 @@ export default function App() {
         );
       }
     }
-  }, [persistActiveSyncState]);
+  }, [persistActiveSyncState, recordChecklistHistorySnapshot]);
 
   // Auto-save active draft to IndexedDB for instant offline safety
   useEffect(() => {
@@ -1349,12 +1363,13 @@ export default function App() {
     const collab = activeCollaborationRef.current;
     const isOwner = !collab || collab.ownerId === activeUid;
     const nextSyncVersion = (collab?.syncVersion ?? 0) + 1;
-    const actorName =
-      activeUser?.displayName ||
-      activeUser?.email ||
-      snapshot.meta.inspectedBy ||
-      getAccountInspectorName(activeAccountRef.current) ||
-      'Inspector';
+    const actorName = resolveCurrentAccountActorName(
+      activeAccountRef.current,
+      activeUser
+    );
+
+    // Record granular history entry synchronously against latest snapshot before awaiting network
+    void recordChecklistHistorySnapshot(snapshot, 'autosave', { actorName });
 
     const dirtySnap: ReportDirtyDelta = {
       full:
@@ -1446,8 +1461,12 @@ export default function App() {
         });
       }
 
-      // Record a throttled version history snapshot for real-time autosaves
-      void recordChecklistHistorySnapshot(persistedSnapshot, 'autosave');
+      if (didForkId) {
+        lastHistorySnapshotRef.current.set(
+          sanitizeId(persistedSnapshot.id, 'insp'),
+          persistedSnapshot
+        );
+      }
 
       // If any local/failed photos remain on this report or saved local reports while online, kick off background sync
       const hasPendingPhotos =
@@ -2118,12 +2137,10 @@ export default function App() {
           photo,
           {
             reportOwnerId: activeCollaborationRef.current?.ownerId || activeUid,
-            actorName:
-              activeUser?.displayName ||
-              activeUser?.email ||
-              snapshotReport.meta.inspectedBy ||
-              getAccountInspectorName(activeAccountRef.current) ||
-              'Inspector',
+            actorName: resolveCurrentAccountActorName(
+              activeAccountRef.current,
+              activeUser
+            ),
           }
         );
 
@@ -2368,6 +2385,7 @@ export default function App() {
 
     reportRef.current = nextReport;
     setReport(nextReport);
+    void recordChecklistHistorySnapshot(nextReport, 'autosave');
 
     // Immediately auto-save BOTH active draft AND local report snapshot + photo vault in IndexedDB
     void Promise.all([
@@ -2578,12 +2596,10 @@ export default function App() {
             photo,
             {
               reportOwnerId: sharedMatch?.ownerId || activeUid,
-              actorName:
-                activeUser?.displayName ||
-                activeUser?.email ||
-                targetLocalReport.meta.inspectedBy ||
-                getAccountInspectorName(activeAccountRef.current) ||
-                'Inspector',
+              actorName: resolveCurrentAccountActorName(
+                activeAccountRef.current,
+                activeUser
+              ),
             }
           );
 
@@ -3403,12 +3419,7 @@ export default function App() {
       }
 
       const collab = activeCollaborationRef.current;
-      const actorName =
-        user?.displayName ||
-        user?.email ||
-        snapshot.meta.inspectedBy ||
-        getAccountInspectorName(activeAccount) ||
-        'Inspector';
+      const actorName = resolveCurrentAccountActorName(activeAccount, user);
       const nextSyncVersion = (collab?.syncVersion ?? 0) + 1;
       const {
         report: savedOnline,
@@ -3556,8 +3567,7 @@ export default function App() {
     if (!existing) {
       setIsSavingOnline(true);
       try {
-        const actorName =
-          user.displayName || user.email || report.meta.inspectedBy || 'Inspector';
+        const actorName = resolveCurrentAccountActorName(activeAccount, user);
         const { report: savedOnline } = await saveReportOnline(user.uid, report, {
           actorName,
           reportOwnerId: user.uid,
@@ -3590,12 +3600,7 @@ export default function App() {
         showToast('Report not found');
         return;
       }
-      const actorName =
-        user?.displayName ||
-        user?.email ||
-        loaded.report.meta.inspectedBy ||
-        getAccountInspectorName(activeAccount) ||
-        'Inspector';
+      const actorName = resolveCurrentAccountActorName(activeAccount, user);
       const nextReportSequence = computeNextBranchReportSequence(
         loaded.report.meta.storeLocation,
         loaded.report.meta.dateOfInspection,
@@ -3608,6 +3613,10 @@ export default function App() {
         { nextReportSequence }
       );
       setCustomBranchForReportId(null);
+      lastHistorySnapshotRef.current.set(
+        sanitizeId(duplicated.id, 'insp'),
+        duplicated
+      );
       setReport(duplicated);
       setActiveCollaboration(null);
       setHasUnsavedCloudChanges(false);
@@ -3627,12 +3636,7 @@ export default function App() {
   const handleDuplicateCurrentReport = async () => {
     setIsSavingOnline(true);
     try {
-      const actorName =
-        user?.displayName ||
-        user?.email ||
-        report.meta.inspectedBy ||
-        getAccountInspectorName(activeAccount) ||
-        'Inspector';
+      const actorName = resolveCurrentAccountActorName(activeAccount, user);
       const nextReportSequence = computeNextBranchReportSequence(
         report.meta.storeLocation,
         report.meta.dateOfInspection,
@@ -3711,12 +3715,7 @@ export default function App() {
   const handleUploadLocalReportToCloud = async (entry: InspectionReport) => {
     setBusyReportId(entry.id);
     try {
-      const actorName =
-        user?.displayName ||
-        user?.email ||
-        entry.meta.inspectedBy ||
-        getAccountInspectorName(activeAccount) ||
-        'Inspector';
+      const actorName = resolveCurrentAccountActorName(activeAccount, user);
       const { report: savedOnline, failedPhotoCount } = await saveReportOnline(
         effectiveUid,
         withResolvedSequence(entry),
@@ -3769,8 +3768,13 @@ export default function App() {
         showToast('Report not found');
         return;
       }
+      const resolvedReport = withResolvedSequence(loaded.report);
+      lastHistorySnapshotRef.current.set(
+        sanitizeId(resolvedReport.id, 'insp'),
+        resolvedReport
+      );
       setCustomBranchForReportId(null);
-      setReport(withResolvedSequence(loaded.report));
+      setReport(resolvedReport);
       setActiveCollaboration(loaded.collaboration);
       setHasUnsavedCloudChanges(false);
       setLastSyncedAt(loaded.report.updatedAt || new Date().toISOString());
@@ -4370,6 +4374,7 @@ export default function App() {
     } else {
       setCustomBranchForReportId(null);
     }
+    lastHistorySnapshotRef.current.set(sanitizeId(fresh.id, 'insp'), fresh);
     setReport(fresh);
     setActiveCollaboration(null);
     setHasUnsavedCloudChanges(Boolean(cleanedBranch));
@@ -6748,11 +6753,10 @@ export default function App() {
               ? {
                   id: report.id,
                   ownerId: user.uid,
-                  ownerName:
-                    user.displayName ||
-                    user.email ||
-                    report.meta.inspectedBy ||
-                    'Inspector',
+                  ownerName: resolveCurrentAccountActorName(
+                    activeAccount,
+                    user
+                  ),
                   accessRole: 'owner',
                   documentationNo: report.meta.documentationNo,
                   revisionNo: report.meta.revisionNo,
@@ -6777,8 +6781,11 @@ export default function App() {
                   activeShareRole:
                     activeCollaboration?.activeShareRole ?? 'none',
                   syncVersion: activeCollaboration?.syncVersion ?? 1,
-                  lastEditedByUid: user.uid,
-                  lastEditedByName: user.displayName || user.email || '',
+                  lastEditedByUid: effectiveUid,
+                  lastEditedByName: resolveCurrentAccountActorName(
+                    activeAccount,
+                    user
+                  ),
                   createdAtIso: report.updatedAt,
                   updatedAtIso: report.updatedAt,
                 }

@@ -1,9 +1,9 @@
+import emailjs from '@emailjs/browser';
 import {
   ALL_CHECKLIST_ITEMS,
   CHECKLIST_SECTIONS,
   IQAF_BASIS_STATEMENT,
   REPORT_CONFIDENTIALITY_NOTICE,
-  SECTION_RANGE_LABEL,
   TOTAL_ITEMS_COUNT,
   createEmptyResponse,
   formatDisplayDate,
@@ -11,19 +11,7 @@ import {
   formatReportNo,
 } from '../data/checklistData';
 import type { InspectionReport } from '../types/inspection';
-
-export interface DeviationAiSuggestion {
-  itemNumber: number;
-  rootCauseHint: string;
-  recommendedAction: string;
-  preventiveMeasure: string;
-}
-
-export interface EmailAiAnalysis {
-  overallEmailNote: string;
-  suggestions: DeviationAiSuggestion[];
-  generatedAt: string;
-}
+import { getAuthBearerToken } from './accountAuth';
 
 export interface EmailDeviationItem {
   itemNumber: number;
@@ -33,17 +21,6 @@ export interface EmailDeviationItem {
   recordedDeviation: string;
   recordedCorrectiveAction: string;
   photoCount: number;
-}
-
-export interface EmailCategoryRow {
-  code: string;
-  title: string;
-  total: number;
-  yes: number;
-  no: number;
-  na: number;
-  pending: number;
-  score: number | null;
 }
 
 export interface ComputedEmailReportData {
@@ -62,15 +39,8 @@ export interface ComputedEmailReportData {
   applicable: number;
   totalPhotos: number;
   complianceRate: number | null;
-  categoryRows: EmailCategoryRow[];
+  tenPointScore: number | null;
   deviations: EmailDeviationItem[];
-  signOffs: {
-    label: string;
-    role: string;
-    name: string;
-    date: string;
-    signed: boolean;
-  }[];
 }
 
 export class GmailAuthError extends Error {
@@ -89,44 +59,20 @@ export function computeReportEmailData(
   let na = 0;
   let totalPhotos = 0;
 
-  const categoryRows: EmailCategoryRow[] = CHECKLIST_SECTIONS.map((section) => {
-    let sYes = 0;
-    let sNo = 0;
-    let sNa = 0;
-    let sPending = 0;
-
-    for (const item of section.items) {
-      const resp = report.responses[item.number] ?? createEmptyResponse();
-      if (resp.complied === 'Yes') {
-        sYes++;
-        yes++;
-        answered++;
-      } else if (resp.complied === 'No') {
-        sNo++;
-        no++;
-        answered++;
-      } else if (resp.complied === 'N/A') {
-        sNa++;
-        na++;
-        answered++;
-      } else {
-        sPending++;
-      }
-      totalPhotos += resp.photos.length;
+  for (const item of ALL_CHECKLIST_ITEMS) {
+    const resp = report.responses[item.number] ?? createEmptyResponse();
+    if (resp.complied === 'Yes') {
+      yes++;
+      answered++;
+    } else if (resp.complied === 'No') {
+      no++;
+      answered++;
+    } else if (resp.complied === 'N/A') {
+      na++;
+      answered++;
     }
-
-    const sApplicable = sYes + sNo;
-    return {
-      code: section.code,
-      title: section.title,
-      total: section.items.length,
-      yes: sYes,
-      no: sNo,
-      na: sNa,
-      pending: sPending,
-      score: sApplicable > 0 ? Math.round((sYes / sApplicable) * 100) : null,
-    };
-  });
+    totalPhotos += resp.photos.length;
+  }
 
   const deviations: EmailDeviationItem[] = ALL_CHECKLIST_ITEMS.filter(
     (item) => report.responses[item.number]?.complied === 'No'
@@ -147,6 +93,8 @@ export function computeReportEmailData(
   const applicable = yes + no;
   const complianceRate =
     applicable > 0 ? Math.round((yes / applicable) * 100) : null;
+  const tenPointScore =
+    complianceRate !== null ? Number((complianceRate / 10).toFixed(1)) : null;
 
   return {
     reportNo: formatReportNo(
@@ -173,99 +121,13 @@ export function computeReportEmailData(
     applicable,
     totalPhotos,
     complianceRate,
-    categoryRows,
+    tenPointScore,
     deviations,
-    signOffs: [
-      {
-        label: 'Performed By',
-        role: 'Food Safety Compliance Officer',
-        name: report.signOffs.performedBy.printedName.trim(),
-        date: formatDisplayDate(report.signOffs.performedBy.date),
-        signed: Boolean(report.signOffs.performedBy.signatureDataUrl),
-      },
-      {
-        label: 'Acknowledged By',
-        role: 'Restaurant / Shift Manager',
-        name: report.signOffs.acknowledgedBy.printedName.trim(),
-        date: formatDisplayDate(report.signOffs.acknowledgedBy.date),
-        signed: Boolean(report.signOffs.acknowledgedBy.signatureDataUrl),
-      },
-      {
-        label: 'Noted By',
-        role: 'Area Manager',
-        name: report.signOffs.notedBy.printedName.trim(),
-        date: formatDisplayDate(report.signOffs.notedBy.date),
-        signed: Boolean(report.signOffs.notedBy.signatureDataUrl),
-      },
-      {
-        label: 'Reviewed By',
-        role: 'Learning and Development Manager',
-        name: report.signOffs.reviewedBy.printedName.trim(),
-        date: formatDisplayDate(report.signOffs.reviewedBy.date),
-        signed: Boolean(report.signOffs.reviewedBy.signatureDataUrl),
-      },
-      {
-        label: 'Approved By',
-        role: 'Quality Assurance Specialist / FSCO',
-        name: report.signOffs.approvedBy.printedName.trim(),
-        date: formatDisplayDate(report.signOffs.approvedBy.date),
-        signed: Boolean(report.signOffs.approvedBy.signatureDataUrl),
-      },
-    ],
   };
 }
 
-export async function fetchAiDeviationSuggestions(
-  report: InspectionReport
-): Promise<EmailAiAnalysis> {
-  const data = computeReportEmailData(report);
-
-  const response = await fetch('/api/ai/deviation-suggestions', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      storeLocation: data.storeLocation,
-      dateOfInspection: data.dateFormatted,
-      reportNo: data.reportNo,
-      complianceRate: data.complianceRate,
-      totalChecked: data.answered,
-      yesCount: data.yes,
-      deviations: data.deviations.map((d) => ({
-        itemNumber: d.itemNumber,
-        sectionCode: d.sectionCode,
-        sectionTitle: d.sectionTitle,
-        itemText: d.itemText,
-        recordedDeviation: d.recordedDeviation,
-        recordedCorrectiveAction: d.recordedCorrectiveAction,
-      })),
-    }),
-  });
-
-  const payload = (await response.json().catch(() => null)) as
-    | (EmailAiAnalysis & { error?: string })
-    | null;
-
-  if (!response.ok) {
-    throw new Error(
-      payload?.error ||
-        `Unable to generate AI suggestions (HTTP ${response.status}).`
-    );
-  }
-
-  if (!payload || !Array.isArray(payload.suggestions)) {
-    throw new Error('Unexpected response format from AI suggestion service.');
-  }
-
-  return {
-    overallEmailNote: payload.overallEmailNote || '',
-    suggestions: payload.suggestions,
-    generatedAt: payload.generatedAt || new Date().toISOString(),
-  };
-}
-
-const SIMPLE_EMAIL_REGEX = /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]{2,}$/;
+const SIMPLE_EMAIL_REGEX =
+  /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]{2,}$/;
 
 export function stripHeaderBreaks(value: string): string {
   return value.replace(/[\r\n]+/g, ' ').trim();
@@ -315,25 +177,41 @@ function formatMultilineHtml(value: string): string {
 export interface EmailComposePayload {
   reportData: ComputedEmailReportData;
   senderNote: string;
-  includeAiSuggestions: boolean;
-  aiAnalysis: EmailAiAnalysis | null;
+}
+
+export function buildDeviationsPlainText(
+  deviations: EmailDeviationItem[]
+): string {
+  if (deviations.length === 0) {
+    return 'No non-compliant items ("No") were recorded during this inspection.';
+  }
+  return deviations
+    .map((dev) => {
+      const lines = [
+        `Item #${dev.itemNumber} [${dev.sectionCode}. ${dev.sectionTitle}]`,
+        `Requirement: ${dev.itemText}`,
+        `Recorded Findings: ${dev.recordedDeviation || 'Not specified'}`,
+        `Recorded Corrective Action: ${dev.recordedCorrectiveAction || 'Not specified'}`,
+      ];
+      if (dev.photoCount > 0) {
+        lines.push(`Attached Photo Proofs: ${dev.photoCount}`);
+      }
+      return lines.join('\r\n');
+    })
+    .join('\r\n\r\n');
 }
 
 export function buildEmailPlainText({
   reportData,
   senderNote,
-  includeAiSuggestions,
-  aiAnalysis,
 }: EmailComposePayload): string {
   const lines: string[] = [];
-  const suggestionMap = new Map<number, DeviationAiSuggestion>();
-  if (includeAiSuggestions && aiAnalysis) {
-    for (const s of aiAnalysis.suggestions) {
-      suggestionMap.set(s.itemNumber, s);
-    }
-  }
+  const scoreDisplay =
+    reportData.complianceRate !== null
+      ? `${reportData.complianceRate}% (${reportData.tenPointScore} / 10 pts)`
+      : 'N/A';
 
-  lines.push('STORE INSPECTION COMPLIANCE REPORT');
+  lines.push('STORE INSPECTION COMPLIANCE SUMMARY');
   lines.push(`Report No.: ${reportData.reportNo}`);
   lines.push(
     `Basis: ${reportData.documentationNo} (Rev. ${reportData.revisionNo})`
@@ -348,16 +226,17 @@ export function buildEmailPlainText({
     lines.push('');
   }
 
-  lines.push('INSPECTION DETAILS');
+  lines.push('INSPECTION SUMMARY');
   lines.push(`Store Location: ${reportData.storeLocation}`);
   lines.push(`Date of Inspection: ${reportData.dateFormatted}`);
   lines.push(`Time of Inspection: ${reportData.timeFormatted}`);
   lines.push(`Inspected By: ${reportData.inspectedBy}`);
   lines.push('');
 
-  lines.push('OVERALL COMPLIANCE RESULTS');
+  lines.push('OVERALL SCORE & SUMMARY');
+  lines.push(`Compliance Score: ${scoreDisplay}`);
   lines.push(
-    `Compliance Score: ${reportData.complianceRate !== null ? `${reportData.complianceRate}%` : 'N/A'}`
+    `10-Point Score: ${reportData.tenPointScore !== null ? `${reportData.tenPointScore} / 10` : 'N/A'}`
   );
   lines.push(
     `Items Checked: ${reportData.answered} / ${TOTAL_ITEMS_COUNT} (${reportData.unanswered} pending)`
@@ -367,101 +246,55 @@ export function buildEmailPlainText({
   );
   lines.push('');
 
-  if (includeAiSuggestions && aiAnalysis?.overallEmailNote?.trim()) {
-    lines.push('AI COMPLIANCE SUMMARY (EMAIL ONLY)');
-    lines.push(aiAnalysis.overallEmailNote.trim());
-    lines.push('');
-  }
-
-  lines.push(
-    `DEVIATIONS${includeAiSuggestions && aiAnalysis ? ' & AI-GENERATED SUGGESTIONS (EMAIL ONLY)' : ''} (${reportData.deviations.length})`
-  );
+  lines.push(`RECORDED DEVIATIONS (${reportData.deviations.length})`);
   lines.push('-'.repeat(64));
-  if (reportData.deviations.length === 0) {
-    lines.push('No non-compliant items ("No") were recorded during this inspection.');
-    lines.push('');
-  } else {
-    for (const dev of reportData.deviations) {
-      const suggestion = suggestionMap.get(dev.itemNumber);
-      lines.push(
-        `Item #${dev.itemNumber} [${dev.sectionCode}. ${dev.sectionTitle}]`
-      );
-      lines.push(`Requirement: ${dev.itemText}`);
-      lines.push(
-        `Recorded Findings: ${dev.recordedDeviation || 'Not specified'}`
-      );
-      lines.push(
-        `Recorded Corrective Action: ${dev.recordedCorrectiveAction || 'Not specified'}`
-      );
-      if (dev.photoCount > 0) {
-        lines.push(`Attached Photo Proofs in Report: ${dev.photoCount}`);
-      }
-      if (suggestion) {
-        lines.push('AI-Generated Guidance (Email Only):');
-        if (suggestion.rootCauseHint) {
-          lines.push(`  - Risk / Root Cause: ${suggestion.rootCauseHint}`);
-        }
-        if (suggestion.recommendedAction) {
-          lines.push(`  - Suggested Action: ${suggestion.recommendedAction}`);
-        }
-        if (suggestion.preventiveMeasure) {
-          lines.push(`  - Preventive Tip: ${suggestion.preventiveMeasure}`);
-        }
-      }
-      lines.push('');
-    }
-  }
-
-  lines.push(`COMPLIANCE BREAKDOWN BY CATEGORY (SECTIONS ${SECTION_RANGE_LABEL})`);
-  lines.push('-'.repeat(64));
-  for (const row of reportData.categoryRows) {
-    const scoreStr = row.score !== null ? `${row.score}%` : '—';
-    lines.push(
-      `${row.code}. ${row.title}: ${scoreStr} (Yes: ${row.yes}, No: ${row.no}, N/A: ${row.na}, Pending: ${row.pending})`
-    );
-  }
-  lines.push('');
-
-  lines.push('SIGN-OFF STATUS');
-  for (const slot of reportData.signOffs) {
-    const status = slot.signed ? 'Signed' : 'Pending signature';
-    const person = slot.name || 'Name pending';
-    const datePart = slot.date ? ` (${slot.date})` : '';
-    lines.push(`- ${slot.label} (${slot.role}): ${person}${datePart} — ${status}`);
-  }
+  lines.push(buildDeviationsPlainText(reportData.deviations));
   lines.push('');
   lines.push('-'.repeat(64));
   lines.push(`Report No.: ${reportData.reportNo}`);
   lines.push(IQAF_BASIS_STATEMENT);
   lines.push(REPORT_CONFIDENTIALITY_NOTICE);
-  if (includeAiSuggestions && aiAnalysis) {
-    lines.push(
-      'Note: AI-generated suggestions are provided in this email summary only and are not part of the official IQAF-005 PDF or Excel report.'
-    );
-  }
 
   return lines.join('\r\n');
+}
+
+export function buildMailtoHref({
+  to,
+  cc,
+  subject,
+  reportData,
+  senderNote,
+}: {
+  to: string[];
+  cc: string[];
+  subject: string;
+  reportData: ComputedEmailReportData;
+  senderNote: string;
+}): string {
+  const plainText = buildEmailPlainText({ reportData, senderNote });
+  const toPart = to.map((addr) => encodeURIComponent(stripHeaderBreaks(addr))).join(',');
+  const params: string[] = [];
+  if (cc.length > 0) {
+    params.push(`cc=${encodeURIComponent(cc.map(stripHeaderBreaks).join(', '))}`);
+  }
+  const cleanSubj = stripHeaderBreaks(subject);
+  if (cleanSubj) {
+    params.push(`subject=${encodeURIComponent(cleanSubj)}`);
+  }
+  params.push(`body=${encodeURIComponent(plainText)}`);
+  return `mailto:${toPart}?${params.join('&')}`;
 }
 
 export function buildEmailHtml({
   reportData,
   senderNote,
-  includeAiSuggestions,
-  aiAnalysis,
 }: EmailComposePayload): string {
-  const suggestionMap = new Map<number, DeviationAiSuggestion>();
-  if (includeAiSuggestions && aiAnalysis) {
-    for (const s of aiAnalysis.suggestions) {
-      suggestionMap.set(s.itemNumber, s);
-    }
-  }
-
   const scoreColor =
     reportData.complianceRate === null
       ? '#334155'
-      : reportData.complianceRate >= 90
+      : reportData.complianceRate >= 85
         ? '#047857'
-        : reportData.complianceRate >= 75
+        : reportData.complianceRate >= 70
           ? '#b45309'
           : '#b91c1c';
 
@@ -472,30 +305,6 @@ export function buildEmailHtml({
         </div>`
       : reportData.deviations
           .map((dev) => {
-            const suggestion = suggestionMap.get(dev.itemNumber);
-            const aiBlock = suggestion
-              ? `<div style="margin-top:10px;padding:12px 14px;background:#f8fafc;border-left:3px solid #1e293b;border-radius:0 6px 6px 0;">
-                  <div style="font-size:11px;font-weight:700;letter-spacing:0.03em;text-transform:uppercase;color:#334155;margin-bottom:6px;">
-                    AI-Generated Suggestion (Email Only)
-                  </div>
-                  ${
-                    suggestion.rootCauseHint
-                      ? `<div style="font-size:12.5px;color:#334155;margin-bottom:5px;line-height:1.45;"><strong>Risk / Root Cause:</strong> ${formatMultilineHtml(suggestion.rootCauseHint)}</div>`
-                      : ''
-                  }
-                  ${
-                    suggestion.recommendedAction
-                      ? `<div style="font-size:12.5px;color:#0f172a;margin-bottom:5px;line-height:1.45;"><strong>Suggested Action:</strong> ${formatMultilineHtml(suggestion.recommendedAction)}</div>`
-                      : ''
-                  }
-                  ${
-                    suggestion.preventiveMeasure
-                      ? `<div style="font-size:12.5px;color:#334155;line-height:1.45;"><strong>Preventive Control:</strong> ${formatMultilineHtml(suggestion.preventiveMeasure)}</div>`
-                      : ''
-                  }
-                </div>`
-              : '';
-
             return `<div style="border:1px solid #e2e8f0;border-radius:8px;margin-bottom:12px;overflow:hidden;background:#ffffff;">
               <div style="background:#fef2f2;border-bottom:1px solid #fecaca;padding:9px 14px;">
                 <span style="font-family:monospace;font-weight:700;color:#b91c1c;font-size:12.5px;">Item #${dev.itemNumber}</span>
@@ -518,61 +327,15 @@ export function buildEmailHtml({
                     dev.photoCount > 0
                       ? `<tr>
                           <td style="padding:4px 8px 4px 0;vertical-align:top;color:#64748b;font-weight:600;">Photo Proofs Logged:</td>
-                          <td style="padding:4px 0;vertical-align:top;color:#334155;">${dev.photoCount} ${dev.photoCount === 1 ? 'photo' : 'photos'} attached in full PDF/online report</td>
+                          <td style="padding:4px 0;vertical-align:top;color:#334155;">${dev.photoCount} ${dev.photoCount === 1 ? 'photo' : 'photos'} attached in report</td>
                         </tr>`
                       : ''
                   }
                 </table>
-                ${aiBlock}
               </div>
             </div>`;
           })
           .join('');
-
-  const categoryRowsHtml = reportData.categoryRows
-    .map((row) => {
-      const scoreText = row.score !== null ? `${row.score}%` : '—';
-      const rowScoreColor =
-        row.score === null
-          ? '#94a3b8'
-          : row.score === 100
-            ? '#047857'
-            : row.score >= 80
-              ? '#b45309'
-              : '#b91c1c';
-      return `<tr>
-        <td style="padding:7px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#0f172a;">
-          <strong style="font-family:monospace;color:#64748b;">${escapeHtml(row.code)}.</strong> ${escapeHtml(row.title)}
-        </td>
-        <td style="padding:7px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;text-align:center;font-family:monospace;color:#047857;">${row.yes}</td>
-        <td style="padding:7px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;text-align:center;font-family:monospace;color:${row.no > 0 ? '#b91c1c;font-weight:700' : '#94a3b8'};">${row.no}</td>
-        <td style="padding:7px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;text-align:center;font-family:monospace;color:#64748b;">${row.na}</td>
-        <td style="padding:7px 6px;border-bottom:1px solid #e2e8f0;font-size:12px;text-align:center;font-family:monospace;color:#64748b;">${row.pending}</td>
-        <td style="padding:7px 10px;border-bottom:1px solid #e2e8f0;font-size:12px;text-align:right;font-family:monospace;font-weight:700;color:${rowScoreColor};">${scoreText}</td>
-      </tr>`;
-    })
-    .join('');
-
-  const renderSignOffCell = (
-    slot: ComputedEmailReportData['signOffs'][number],
-    widthPct: string
-  ) => `<td style="width:${widthPct};padding:10px;border:1px solid #e2e8f0;vertical-align:top;background:#f8fafc;">
-        <div style="font-size:11.5px;font-weight:700;color:#0f172a;">${escapeHtml(slot.label)}</div>
-        <div style="font-size:11px;color:#64748b;margin-bottom:6px;">${escapeHtml(slot.role)}</div>
-        <div style="font-size:12px;color:#0f172a;font-weight:600;">${slot.name ? escapeHtml(slot.name) : '<span style="color:#94a3b8;font-weight:400;">Name pending</span>'}</div>
-        <div style="font-size:11px;color:${slot.signed ? '#047857' : '#b45309'};margin-top:3px;font-weight:600;">
-          ${slot.signed ? 'Signed' : 'Signature pending'}${slot.date ? ` · ${escapeHtml(slot.date)}` : ''}
-        </div>
-      </td>`;
-
-  const topSignOffCellsHtml = reportData.signOffs
-    .slice(0, 3)
-    .map((slot) => renderSignOffCell(slot, '33.33%'))
-    .join('');
-  const bottomSignOffCellsHtml = reportData.signOffs
-    .slice(3)
-    .map((slot) => renderSignOffCell(slot, '50%'))
-    .join('');
 
   return `<!doctype html>
 <html lang="en">
@@ -588,7 +351,7 @@ export function buildEmailHtml({
                   REPORT NO.: ${escapeHtml(reportData.reportNo)}
                 </div>
                 <h1 style="margin:6px 0 4px 0;font-size:20px;line-height:1.25;font-weight:700;color:#ffffff;">
-                  Store Inspection Compliance Report
+                  Store Inspection Compliance Summary
                 </h1>
                 <div style="font-size:12.5px;color:#e2e8f0;">
                   ${escapeHtml(reportData.storeLocation)} · ${escapeHtml(reportData.dateFormatted)}
@@ -606,7 +369,7 @@ export function buildEmailHtml({
                     : ''
                 }
 
-                <!-- Inspection Metadata -->
+                <!-- Inspection Summary Metadata -->
                 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:18px;font-size:12.5px;">
                   <tr>
                     <td style="padding:8px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-weight:600;color:#475569;width:34%;">Store Location</td>
@@ -626,93 +389,47 @@ export function buildEmailHtml({
                   </tr>
                 </table>
 
-                <!-- KPI Strip -->
-                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:18px;">
+                <!-- Score & Summary KPI Strip -->
+                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #e2e8f0;border-radius:8px;margin-bottom:20px;">
                   <tr>
-                    <td style="width:25%;padding:12px;border-right:1px solid #e2e8f0;text-align:center;">
-                      <div style="font-size:11px;color:#64748b;font-weight:600;">Compliance Score</div>
-                      <div style="font-size:22px;font-weight:700;font-family:monospace;color:${scoreColor};margin-top:4px;">
+                    <td style="width:20%;padding:12px 8px;border-right:1px solid #e2e8f0;text-align:center;">
+                      <div style="font-size:11px;color:#64748b;font-weight:600;">Compliance Rate</div>
+                      <div style="font-size:20px;font-weight:700;font-family:monospace;color:${scoreColor};margin-top:4px;">
                         ${reportData.complianceRate !== null ? `${reportData.complianceRate}%` : '—'}
                       </div>
                     </td>
-                    <td style="width:25%;padding:12px;border-right:1px solid #e2e8f0;text-align:center;">
+                    <td style="width:20%;padding:12px 8px;border-right:1px solid #e2e8f0;text-align:center;">
+                      <div style="font-size:11px;color:#64748b;font-weight:600;">10-Point Score</div>
+                      <div style="font-size:20px;font-weight:700;font-family:monospace;color:${scoreColor};margin-top:4px;">
+                        ${reportData.tenPointScore !== null ? `${reportData.tenPointScore} / 10` : '—'}
+                      </div>
+                    </td>
+                    <td style="width:20%;padding:12px 8px;border-right:1px solid #e2e8f0;text-align:center;">
                       <div style="font-size:11px;color:#64748b;font-weight:600;">Items Checked</div>
-                      <div style="font-size:20px;font-weight:700;font-family:monospace;color:#0f172a;margin-top:4px;">
+                      <div style="font-size:19px;font-weight:700;font-family:monospace;color:#0f172a;margin-top:4px;">
                         ${reportData.answered}/${TOTAL_ITEMS_COUNT}
                       </div>
                     </td>
-                    <td style="width:25%;padding:12px;border-right:1px solid #e2e8f0;text-align:center;">
+                    <td style="width:20%;padding:12px 8px;border-right:1px solid #e2e8f0;text-align:center;">
                       <div style="font-size:11px;color:#64748b;font-weight:600;">Complied (Yes)</div>
-                      <div style="font-size:20px;font-weight:700;font-family:monospace;color:#047857;margin-top:4px;">
+                      <div style="font-size:19px;font-weight:700;font-family:monospace;color:#047857;margin-top:4px;">
                         ${reportData.yes}
                       </div>
                     </td>
-                    <td style="width:25%;padding:12px;text-align:center;">
+                    <td style="width:20%;padding:12px 8px;text-align:center;">
                       <div style="font-size:11px;color:#64748b;font-weight:600;">Deviations (No)</div>
-                      <div style="font-size:20px;font-weight:700;font-family:monospace;color:${reportData.no > 0 ? '#b91c1c' : '#047857'};margin-top:4px;">
+                      <div style="font-size:19px;font-weight:700;font-family:monospace;color:${reportData.no > 0 ? '#b91c1c' : '#047857'};margin-top:4px;">
                         ${reportData.no}
                       </div>
                     </td>
                   </tr>
                 </table>
 
-                ${
-                  includeAiSuggestions && aiAnalysis?.overallEmailNote?.trim()
-                    ? `<div style="margin-bottom:20px;padding:14px 16px;background:#f8fafc;border:1px solid #cbd5e1;border-left:4px solid #b91c1c;border-radius:6px;">
-                        <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:#475569;margin-bottom:5px;">
-                          AI Compliance Executive Summary (Email Only)
-                        </div>
-                        <div style="font-size:13px;line-height:1.5;color:#0f172a;">
-                          ${formatMultilineHtml(aiAnalysis.overallEmailNote.trim())}
-                        </div>
-                      </div>`
-                    : ''
-                }
-
-                <!-- Deviations & AI Suggestions -->
+                <!-- Deviations List -->
                 <h2 style="margin:0 0 10px 0;font-size:15px;font-weight:700;color:#0f172a;">
-                  Deviations${includeAiSuggestions && aiAnalysis ? ' &amp; AI-Generated Suggestions (Email Only)' : ''} (${reportData.deviations.length})
+                  Recorded Deviations (${reportData.deviations.length})
                 </h2>
                 ${deviationsHtml}
-
-                <!-- Category Breakdown -->
-                <h2 style="margin:22px 0 10px 0;font-size:15px;font-weight:700;color:#0f172a;">
-                  Compliance Breakdown by Category (Sections ${SECTION_RANGE_LABEL})
-                </h2>
-                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;border:1px solid #e2e8f0;margin-bottom:20px;">
-                  <thead>
-                    <tr style="background:#f1f5f9;">
-                      <th align="left" style="padding:8px 10px;border-bottom:1px solid #cbd5e1;font-size:11.5px;color:#334155;">Category</th>
-                      <th align="center" style="padding:8px 6px;border-bottom:1px solid #cbd5e1;font-size:11.5px;color:#334155;">Yes</th>
-                      <th align="center" style="padding:8px 6px;border-bottom:1px solid #cbd5e1;font-size:11.5px;color:#334155;">No</th>
-                      <th align="center" style="padding:8px 6px;border-bottom:1px solid #cbd5e1;font-size:11.5px;color:#334155;">N/A</th>
-                      <th align="center" style="padding:8px 6px;border-bottom:1px solid #cbd5e1;font-size:11.5px;color:#334155;">Pending</th>
-                      <th align="right" style="padding:8px 10px;border-bottom:1px solid #cbd5e1;font-size:11.5px;color:#334155;">Score</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${categoryRowsHtml}
-                  </tbody>
-                </table>
-
-                <!-- Sign-Off Status -->
-                <h2 style="margin:0 0 10px 0;font-size:15px;font-weight:700;color:#0f172a;">
-                  Sign-Off Status
-                </h2>
-                <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;">
-                  <tr>
-                    ${topSignOffCellsHtml}
-                  </tr>
-                </table>
-                ${
-                  bottomSignOffCellsHtml
-                    ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin-top:-1px;margin-bottom:18px;">
-                        <tr>
-                          ${bottomSignOffCellsHtml}
-                        </tr>
-                      </table>`
-                    : ''
-                }
               </td>
             </tr>
 
@@ -726,13 +443,6 @@ export function buildEmailHtml({
                 <div style="margin-top:4px;font-style:italic;color:#64748b;">
                   ${escapeHtml(REPORT_CONFIDENTIALITY_NOTICE)}
                 </div>
-                ${
-                  includeAiSuggestions && aiAnalysis
-                    ? `<div style="margin-top:4px;color:#64748b;">
-                        AI-generated deviation suggestions appear in this email report only and do not modify the saved IQAF-005 checklist, PDF, or Excel files.
-                      </div>`
-                    : ''
-                }
               </td>
             </tr>
           </table>
@@ -743,6 +453,225 @@ export function buildEmailHtml({
 </html>`;
 }
 
+// ============================================================================
+// EmailJS Automated Report Delivery (Server-Side Proxy + Browser SDK Support)
+// ============================================================================
+export interface EmailJsTemplateParams extends Record<string, unknown> {
+  to_email: string;
+  cc_email: string;
+  subject: string;
+  report_no: string;
+  store_location: string;
+  inspection_date: string;
+  inspection_time: string;
+  inspected_by: string;
+  compliance_score: string;
+  compliance_score_pct: string;
+  compliance_score_10pt: string;
+  items_checked: string;
+  yes_count: number;
+  no_count: number;
+  na_count: number;
+  photo_count: number;
+  deviations_count: number;
+  sender_note: string;
+  deviations_text: string;
+  summary_text: string;
+  message: string;
+  message_html: string;
+}
+
+export function buildEmailJsTemplateParams({
+  to,
+  cc,
+  subject,
+  reportData,
+  senderNote,
+}: {
+  to: string[];
+  cc: string[];
+  subject: string;
+  reportData: ComputedEmailReportData;
+  senderNote: string;
+}): EmailJsTemplateParams {
+  const plainText = buildEmailPlainText({ reportData, senderNote });
+  const html = buildEmailHtml({ reportData, senderNote });
+  const scorePct =
+    reportData.complianceRate !== null ? `${reportData.complianceRate}%` : 'N/A';
+  const score10Pt =
+    reportData.tenPointScore !== null
+      ? `${reportData.tenPointScore} / 10`
+      : 'N/A';
+  const combinedScore =
+    reportData.complianceRate !== null
+      ? `${reportData.complianceRate}% (${reportData.tenPointScore} / 10 pts)`
+      : 'N/A';
+
+  return {
+    to_email: to.map(stripHeaderBreaks).join(', '),
+    cc_email: cc.map(stripHeaderBreaks).join(', '),
+    subject: stripHeaderBreaks(subject),
+    report_no: reportData.reportNo,
+    store_location: reportData.storeLocation,
+    inspection_date: reportData.dateFormatted,
+    inspection_time: reportData.timeFormatted,
+    inspected_by: reportData.inspectedBy,
+    compliance_score: combinedScore,
+    compliance_score_pct: scorePct,
+    compliance_score_10pt: score10Pt,
+    items_checked: `${reportData.answered} / ${TOTAL_ITEMS_COUNT}`,
+    yes_count: reportData.yes,
+    no_count: reportData.no,
+    na_count: reportData.na,
+    photo_count: reportData.totalPhotos,
+    deviations_count: reportData.deviations.length,
+    sender_note: senderNote.trim(),
+    deviations_text: buildDeviationsPlainText(reportData.deviations),
+    summary_text: plainText,
+    message: plainText,
+    message_html: html,
+  };
+}
+
+function getClientEmailJsEnv(): {
+  serviceId: string;
+  templateId: string;
+  publicKey: string;
+  configured: boolean;
+} {
+  const env = (import.meta as unknown as { env?: Record<string, string> }).env ?? {};
+  const serviceId = (env.VITE_EMAILJS_SERVICE_ID || '').trim();
+  const templateId = (env.VITE_EMAILJS_TEMPLATE_ID || '').trim();
+  const publicKey = (env.VITE_EMAILJS_PUBLIC_KEY || '').trim();
+  return {
+    serviceId,
+    templateId,
+    publicKey,
+    configured: Boolean(serviceId && templateId && publicKey),
+  };
+}
+
+export async function checkEmailJsConfigurationStatus(): Promise<{
+  configured: boolean;
+  mode: 'server' | 'client' | 'unconfigured';
+}> {
+  const token = getAuthBearerToken();
+  if (token && !token.startsWith('static-session-')) {
+    try {
+      const res = await fetch('/api/email/status', {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (res.ok && contentType.includes('application/json')) {
+        const data = (await res.json()) as {
+          ok?: boolean;
+          configured?: boolean;
+        };
+        if (data.ok && data.configured) {
+          return { configured: true, mode: 'server' };
+        }
+      }
+    } catch {
+      // Fallback to client env check
+    }
+  }
+
+  const clientEnv = getClientEmailJsEnv();
+  if (clientEnv.configured) {
+    return { configured: true, mode: 'client' };
+  }
+
+  return { configured: false, mode: 'unconfigured' };
+}
+
+export async function sendInspectionEmailViaEmailJs({
+  to,
+  cc,
+  subject,
+  reportData,
+  senderNote,
+}: {
+  to: string[];
+  cc: string[];
+  subject: string;
+  reportData: ComputedEmailReportData;
+  senderNote: string;
+}): Promise<{ id: string }> {
+  if (to.length === 0) {
+    throw new Error('Please enter at least one valid recipient email address.');
+  }
+
+  const templateParams = buildEmailJsTemplateParams({
+    to,
+    cc,
+    subject,
+    reportData,
+    senderNote,
+  });
+
+  // 1. Try server-side proxy (/api/email/send) first
+  const token = getAuthBearerToken();
+  if (token && !token.startsWith('static-session-')) {
+    let serverRespondedJson = false;
+    let resOk = false;
+    let resStatus = 0;
+    let data: { ok?: boolean; messageId?: string; error?: string } = {};
+
+    try {
+      const res = await fetch('/api/email/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ templateParams }),
+      });
+      resOk = res.ok;
+      resStatus = res.status;
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) {
+        data = (await res.json()) as typeof data;
+        serverRespondedJson = true;
+      }
+    } catch {
+      // If server route is unreachable (e.g. static deployment), try client SDK fallback below
+    }
+
+    if (serverRespondedJson) {
+      if (resOk && data.ok) {
+        return { id: data.messageId || `emailjs-${Date.now()}` };
+      }
+      // If server returned 503 (unconfigured on server), check if client VITE_EMAILJS_* is present before throwing
+      if (resStatus !== 503) {
+        throw new Error(data.error || 'EmailJS delivery failed.');
+      }
+    }
+  }
+
+  // 2. Try @emailjs/browser SDK if build-time VITE_EMAILJS_* variables are present
+  const clientEnv = getClientEmailJsEnv();
+  if (clientEnv.configured) {
+    const result = await emailjs.send(
+      clientEnv.serviceId,
+      clientEnv.templateId,
+      templateParams,
+      {
+        publicKey: clientEnv.publicKey,
+      }
+    );
+    return { id: `emailjs-${result.status}-${Date.now()}` };
+  }
+
+  throw new Error(
+    'EmailJS is not configured yet. Add EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in Secrets (.env), or switch to Gmail delivery.'
+  );
+}
+
+// ============================================================================
+// Gmail Direct Send Fallback
+// ============================================================================
 function toBase64(str: string): string {
   const bytes = new TextEncoder().encode(str);
   let binary = '';
@@ -790,9 +719,7 @@ export async function sendInspectionEmailViaGmail({
   }
 
   const boundary = `iqaf_report_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
-  const headers: string[] = [
-    `To: ${to.map(stripHeaderBreaks).join(', ')}`,
-  ];
+  const headers: string[] = [`To: ${to.map(stripHeaderBreaks).join(', ')}`];
   if (cc.length > 0) {
     headers.push(`Cc: ${cc.map(stripHeaderBreaks).join(', ')}`);
   }

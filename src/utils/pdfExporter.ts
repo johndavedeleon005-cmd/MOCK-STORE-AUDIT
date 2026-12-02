@@ -762,7 +762,7 @@ async function renderReportIntoPdf(
       totalApplicable > 0 ? Math.round((totalYes / totalApplicable) * 100) : null;
     const overallScore =
       overallPct !== null
-        ? `${overallPct}% (${Math.round(overallPct / 10)} / 10 pts)`
+        ? `${overallPct}% (${Number((overallPct / 10).toFixed(1))} / 10 pts)`
         : '—';
 
     // Overall KPI Summary Grid

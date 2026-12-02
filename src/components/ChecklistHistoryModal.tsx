@@ -117,7 +117,18 @@ export const ChecklistHistoryModal: React.FC<ChecklistHistoryModalProps> = ({
         const bDev = (currR?.deviation ?? '').trim();
         const aAct = (snapR?.correctiveAction ?? '').trim();
         const bAct = (currR?.correctiveAction ?? '').trim();
-        if (aComp !== bComp || aDev !== bDev || aAct !== bAct) {
+        const aPhotos = (snapR?.photos ?? [])
+          .map((p) => `${p.id}:${(p.caption ?? '').trim()}`)
+          .join('|');
+        const bPhotos = (currR?.photos ?? [])
+          .map((p) => `${p.id}:${(p.caption ?? '').trim()}`)
+          .join('|');
+        if (
+          aComp !== bComp ||
+          aDev !== bDev ||
+          aAct !== bAct ||
+          aPhotos !== bPhotos
+        ) {
           count++;
         }
       }
@@ -452,13 +463,20 @@ export const ChecklistHistoryModal: React.FC<ChecklistHistoryModalProps> = ({
                           const snapR =
                             activeEntry.snapshot.responses[item.number];
                           const currR = currentReport.responses[item.number];
+                          const aPhotos = (snapR?.photos ?? [])
+                            .map((p) => `${p.id}:${(p.caption ?? '').trim()}`)
+                            .join('|');
+                          const bPhotos = (currR?.photos ?? [])
+                            .map((p) => `${p.id}:${(p.caption ?? '').trim()}`)
+                            .join('|');
                           return (
                             (snapR?.complied ?? '') !==
                               (currR?.complied ?? '') ||
                             (snapR?.deviation ?? '').trim() !==
                               (currR?.deviation ?? '').trim() ||
                             (snapR?.correctiveAction ?? '').trim() !==
-                              (currR?.correctiveAction ?? '').trim()
+                              (currR?.correctiveAction ?? '').trim() ||
+                            aPhotos !== bPhotos
                           );
                         });
                         if (visibleItems.length === 0) return null;
@@ -478,13 +496,20 @@ export const ChecklistHistoryModal: React.FC<ChecklistHistoryModalProps> = ({
                                 activeEntry.snapshot.responses[item.number];
                               const currR =
                                 currentReport.responses[item.number];
+                              const aPhotos = (snapR?.photos ?? [])
+                                .map((p) => `${p.id}:${(p.caption ?? '').trim()}`)
+                                .join('|');
+                              const bPhotos = (currR?.photos ?? [])
+                                .map((p) => `${p.id}:${(p.caption ?? '').trim()}`)
+                                .join('|');
                               const differs =
                                 (snapR?.complied ?? '') !==
                                   (currR?.complied ?? '') ||
                                 (snapR?.deviation ?? '').trim() !==
                                   (currR?.deviation ?? '').trim() ||
                                 (snapR?.correctiveAction ?? '').trim() !==
-                                  (currR?.correctiveAction ?? '').trim();
+                                  (currR?.correctiveAction ?? '').trim() ||
+                                aPhotos !== bPhotos;
 
                               return (
                                 <tr

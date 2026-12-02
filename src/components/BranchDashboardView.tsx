@@ -21,6 +21,19 @@ import {
   UserMinus,
 } from 'lucide-react';
 import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  Cell,
+  Pie,
+  PieChart,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
   ALL_CHECKLIST_ITEMS,
   ALL_PRESET_BRANCHES,
   FACILITY_BRANCHES,
@@ -213,6 +226,9 @@ export function BranchDashboardView({
   const [showUnauditedBranches, setShowUnauditedBranches] = useState(true);
   const [expandedBranches, setExpandedBranches] = useState<Record<string, boolean>>({});
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [selectedTrendBranch, setSelectedTrendBranch] = useState<string>('');
+  const [trendChartView, setTrendChartView] = useState<'combined' | 'ratio'>('combined');
+  const [selectedPieAuditId, setSelectedPieAuditId] = useState<string>('ALL_10');
 
   // Deduplicate all available reports across cloud, shared, local snapshots, and active working draft
   const allReports = useMemo<NormalizedBranchReport[]>(() => {
@@ -556,11 +572,226 @@ export function BranchDashboardView({
   ]);
 
   const toggleBranchExpanded = (branchKey: string) => {
+    setSelectedTrendBranch(branchKey);
     setExpandedBranches((prev) => ({
       ...prev,
       [branchKey]: !prev[branchKey],
     }));
   };
+
+  // Resolve active store for the 10-inspection Compliance Rate & Yes/No Ratio Trend section
+  const branchOptionsForTrend = useMemo(() => {
+    return [...allBranchRows].sort((a, b) => {
+      if (a.reports.length !== b.reports.length) {
+        return b.reports.length - a.reports.length;
+      }
+      return a.branchName.localeCompare(b.branchName);
+    });
+  }, [allBranchRows]);
+
+  const effectiveTrendBranchKey = useMemo(() => {
+    if (
+      selectedTrendBranch &&
+      allBranchRows.some((r) => r.branchKey === selectedTrendBranch)
+    ) {
+      return selectedTrendBranch;
+    }
+    const activeFormBranch = normalizeBranchName(
+      currentReport.meta.storeLocation
+    );
+    if (
+      activeFormBranch &&
+      allBranchRows.some(
+        (r) => r.branchKey === activeFormBranch && r.reports.length > 0
+      )
+    ) {
+      return activeFormBranch;
+    }
+    const withMostAudits = branchOptionsForTrend.find(
+      (r) => r.scoredReportsCount > 0
+    );
+    if (withMostAudits) return withMostAudits.branchKey;
+    return allBranchRows[0]?.branchKey ?? 'BANAWE';
+  }, [
+    selectedTrendBranch,
+    allBranchRows,
+    currentReport.meta.storeLocation,
+    branchOptionsForTrend,
+  ]);
+
+  const selectedTrendBranchRow = useMemo(() => {
+    return (
+      allBranchRows.find((r) => r.branchKey === effectiveTrendBranchKey) ?? null
+    );
+  }, [allBranchRows, effectiveTrendBranchKey]);
+
+  const lastTenTrendPoints = useMemo(() => {
+    if (!selectedTrendBranchRow) return [];
+    // Take the 10 most recent inspections with at least 1 applicable (Yes/No) item, then reverse so X-axis flows oldest -> newest
+    const recentTen = selectedTrendBranchRow.reports
+      .filter((r) => r.yes + r.no > 0 || r.answered > 0)
+      .slice(0, 10)
+      .reverse();
+
+    return recentTen.map((rep, idx) => {
+      const seq = rep.reportSequence ?? sequenceMap.get(rep.id);
+      const reportNo = formatReportNo(
+        rep.branchDisplay,
+        rep.dateOfInspection,
+        seq
+      );
+      const applicable = rep.yes + rep.no;
+      const complianceRate =
+        rep.complianceRate !== null
+          ? rep.complianceRate
+          : applicable > 0
+            ? Math.round((rep.yes / applicable) * 100)
+            : 0;
+      const nonComplianceRate = applicable > 0 ? 100 - complianceRate : 0;
+      const tenPtScore = Number((complianceRate / 10).toFixed(1));
+      const ratioDecimal =
+        rep.no > 0
+          ? `${(rep.yes / rep.no).toFixed(1)} : 1`
+          : rep.yes > 0
+            ? `${rep.yes} : 0`
+            : '0 : 0';
+      const shortDate = rep.dateOfInspection
+        ? formatDisplayDate(rep.dateOfInspection).replace(/,\s*\d{4}$/, '')
+        : `Audit #${idx + 1}`;
+      const seqTag = seq ? `#${String(seq).padStart(3, '0')}` : `#${idx + 1}`;
+
+      return {
+        index: idx + 1,
+        id: rep.id,
+        axisLabel: `${seqTag} · ${shortDate}`,
+        reportNo,
+        dateDisplay: formatDisplayDate(rep.dateOfInspection) || 'Undated',
+        inspectedBy: rep.inspectedBy || 'Inspector',
+        yes: rep.yes,
+        no: rep.no,
+        na: rep.na,
+        answered: rep.answered,
+        applicable,
+        complianceRate,
+        nonComplianceRate,
+        tenPtScore,
+        yesNoRatioText: `${rep.yes} Yes / ${rep.no} No (${ratioDecimal})`,
+        reportRef: rep,
+      };
+    });
+  }, [selectedTrendBranchRow, sequenceMap]);
+
+  const trendSummary = useMemo(() => {
+    if (lastTenTrendPoints.length === 0) {
+      return {
+        count: 0,
+        avgRate: null as number | null,
+        avgTenPt: null as number | null,
+        totalYes: 0,
+        totalNo: 0,
+        aggregateRatio: '—',
+        trajectoryDelta: null as number | null,
+        latestPoint: null as (typeof lastTenTrendPoints)[number] | null,
+      };
+    }
+    const count = lastTenTrendPoints.length;
+    const totalYes = lastTenTrendPoints.reduce((s, p) => s + p.yes, 0);
+    const totalNo = lastTenTrendPoints.reduce((s, p) => s + p.no, 0);
+    const avgRate = Math.round(
+      lastTenTrendPoints.reduce((s, p) => s + p.complianceRate, 0) / count
+    );
+    const avgTenPt = Number((avgRate / 10).toFixed(1));
+    const aggregateRatio =
+      totalNo > 0
+        ? `${(totalYes / totalNo).toFixed(1)} : 1`
+        : totalYes > 0
+          ? `${totalYes} : 0`
+          : '0 : 0';
+    const firstRate = lastTenTrendPoints[0].complianceRate;
+    const lastRate = lastTenTrendPoints[count - 1].complianceRate;
+    const trajectoryDelta = count > 1 ? lastRate - firstRate : null;
+
+    return {
+      count,
+      avgRate,
+      avgTenPt,
+      totalYes,
+      totalNo,
+      aggregateRatio,
+      trajectoryDelta,
+      latestPoint: lastTenTrendPoints[count - 1],
+    };
+  }, [lastTenTrendPoints]);
+
+  const activePieMetrics = useMemo(() => {
+    const matchedPoint =
+      selectedPieAuditId !== 'ALL_10'
+        ? lastTenTrendPoints.find((pt) => pt.id === selectedPieAuditId) ?? null
+        : null;
+
+    const yes = matchedPoint ? matchedPoint.yes : trendSummary.totalYes;
+    const no = matchedPoint ? matchedPoint.no : trendSummary.totalNo;
+    const na = matchedPoint
+      ? matchedPoint.na
+      : lastTenTrendPoints.reduce((s, p) => s + p.na, 0);
+    const applicable = yes + no;
+    const yesPct = applicable > 0 ? Math.round((yes / applicable) * 100) : 0;
+    const noPct = applicable > 0 ? 100 - yesPct : 0;
+    const tenPtScore = Number((yesPct / 10).toFixed(1));
+    const ratioText =
+      no > 0
+        ? `${(yes / no).toFixed(1)} : 1`
+        : yes > 0
+          ? `${yes} : 0`
+          : '0 : 0';
+    const scopeLabel = matchedPoint
+      ? `${matchedPoint.reportNo} (${matchedPoint.dateDisplay})`
+      : `All Last ${trendSummary.count} ${
+          trendSummary.count === 1 ? 'Inspection' : 'Inspections'
+        }`;
+
+    const slices =
+      applicable > 0
+        ? [
+            {
+              name: 'Yes (Complied)',
+              shortName: 'Yes',
+              value: yes,
+              percentage: yesPct,
+              color: '#059669',
+            },
+            {
+              name: 'No (Deviations)',
+              shortName: 'No',
+              value: no,
+              percentage: noPct,
+              color: '#dc2626',
+            },
+          ]
+        : [
+            {
+              name: 'No Applicable Items',
+              shortName: 'N/A',
+              value: 1,
+              percentage: 0,
+              color: '#cbd5e1',
+            },
+          ];
+
+    return {
+      matchedPoint,
+      yes,
+      no,
+      na,
+      applicable,
+      yesPct,
+      noPct,
+      tenPtScore,
+      ratioText,
+      scopeLabel,
+      slices,
+    };
+  }, [selectedPieAuditId, lastTenTrendPoints, trendSummary]);
 
   const handleOpenReportRow = (item: NormalizedBranchReport) => {
     if (item.source === 'draft') {
@@ -907,6 +1138,559 @@ export function BranchDashboardView({
           </div>
         </section>
       )}
+
+      {/* Store Compliance Rate Trend & Yes/No Ratio Visualization (Last 10 Inspections) */}
+      <section
+        aria-label="Store compliance rate trend across last 10 inspections"
+        className="bg-white border border-slate-200 rounded-xl overflow-hidden"
+      >
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-bold text-slate-950">
+              Store Compliance Rate Trend &amp; Yes/No Ratio (Last 10 Inspections)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Tracks compliance percentage (Yes / [Yes + No]) and item-level Yes vs. No counts across the 10 most recent audits for{' '}
+              <span className="font-semibold text-slate-800">
+                {selectedTrendBranchRow?.branchName || effectiveTrendBranchKey}
+              </span>
+              {selectedYear !== 'ALL' ? ` in ${selectedYear}` : ''}.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {/* Store / Branch Selector */}
+            <label htmlFor="trend-branch-select" className="sr-only">
+              Select store branch for compliance trend
+            </label>
+            <select
+              id="trend-branch-select"
+              value={effectiveTrendBranchKey}
+              onChange={(e) => setSelectedTrendBranch(e.target.value)}
+              className="h-9 px-3 text-xs font-semibold bg-white border border-slate-300 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-red-700/20 focus:border-red-700"
+            >
+              {branchOptionsForTrend.map((b) => (
+                <option key={b.branchKey} value={b.branchKey}>
+                  {b.branchName} ({b.reports.length}{' '}
+                  {b.reports.length === 1 ? 'audit' : 'audits'}
+                  {b.activeScore !== null ? ` · ${b.activeScore}%` : ''})
+                </option>
+              ))}
+            </select>
+
+            {/* Visualization Mode Toggle */}
+            <div
+              className="inline-flex items-center p-0.5 bg-slate-100 rounded-lg"
+              role="group"
+              aria-label="Trend chart view mode"
+            >
+              <button
+                type="button"
+                onClick={() => setTrendChartView('combined')}
+                className={`px-2.5 h-8 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  trendChartView === 'combined'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Yes/No Pie &amp; Rate Trend
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrendChartView('ratio')}
+                className={`px-2.5 h-8 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  trendChartView === 'ratio'
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Yes/No Pie Chart
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 4-Column Store Trend Summary Strip */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 border-b border-slate-200 bg-slate-50/50">
+          <div className="px-5 py-3">
+            <div className="text-xs text-slate-500">
+              Last {trendSummary.count || 10} Audits Avg
+            </div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span className="text-lg font-bold font-mono tabular-nums text-slate-950">
+                {trendSummary.avgRate !== null ? `${trendSummary.avgRate}%` : '—'}
+              </span>
+              {trendSummary.avgTenPt !== null && (
+                <span className="text-xs font-mono tabular-nums text-slate-600">
+                  ({trendSummary.avgTenPt} / 10 pts)
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="px-5 py-3">
+            <div className="text-xs text-slate-500">
+              Aggregate Yes / No Ratio
+            </div>
+            <div className="mt-1 flex items-baseline gap-2">
+              <span className="text-lg font-bold font-mono tabular-nums text-slate-950">
+                {trendSummary.count > 0
+                  ? `${trendSummary.totalYes}Y : ${trendSummary.totalNo}N`
+                  : '—'}
+              </span>
+              {trendSummary.count > 0 && (
+                <span className="text-xs font-mono tabular-nums text-slate-600">
+                  ({trendSummary.aggregateRatio})
+                </span>
+              )}
+            </div>
+          </div>
+
+          <div className="px-5 py-3">
+            <div className="text-xs text-slate-500">10-Inspection Trajectory</div>
+            <div className="mt-1 flex items-baseline gap-2">
+              {trendSummary.trajectoryDelta !== null ? (
+                <span
+                  className={`inline-flex items-center gap-1 text-lg font-bold font-mono tabular-nums ${
+                    trendSummary.trajectoryDelta > 0
+                      ? 'text-emerald-700'
+                      : trendSummary.trajectoryDelta < 0
+                        ? 'text-red-700'
+                        : 'text-slate-900'
+                  }`}
+                >
+                  {trendSummary.trajectoryDelta > 0 ? (
+                    <TrendingUp className="w-4 h-4" />
+                  ) : trendSummary.trajectoryDelta < 0 ? (
+                    <TrendingDown className="w-4 h-4" />
+                  ) : null}
+                  {trendSummary.trajectoryDelta > 0
+                    ? `+${trendSummary.trajectoryDelta}%`
+                    : `${trendSummary.trajectoryDelta}%`}
+                </span>
+              ) : (
+                <span className="text-lg font-bold font-mono tabular-nums text-slate-400">
+                  —
+                </span>
+              )}
+              <span className="text-xs text-slate-500 tabular-nums">
+                {trendSummary.count > 1
+                  ? `across ${trendSummary.count} audits`
+                  : 'need ≥2 audits'}
+              </span>
+            </div>
+          </div>
+
+          <div className="px-5 py-3">
+            <div className="text-xs text-slate-500">Latest Store Audit</div>
+            <div className="mt-1 flex items-baseline justify-between gap-2">
+              <span className="text-lg font-bold font-mono tabular-nums text-slate-950">
+                {trendSummary.latestPoint
+                  ? `${trendSummary.latestPoint.complianceRate}%`
+                  : '—'}
+              </span>
+              <span className="text-xs text-slate-500 truncate tabular-nums">
+                {trendSummary.latestPoint
+                  ? trendSummary.latestPoint.dateDisplay
+                  : 'No audits yet'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Chart Canvas */}
+        {lastTenTrendPoints.length === 0 ? (
+          <div className="p-8 text-center space-y-2.5">
+            <p className="text-sm font-semibold text-slate-800">
+              No scored inspections recorded yet for{' '}
+              {selectedTrendBranchRow?.branchName || effectiveTrendBranchKey}.
+            </p>
+            <p className="text-xs text-slate-500 max-w-md mx-auto">
+              Select another store from the dropdown above or start a new inspection for{' '}
+              {selectedTrendBranchRow?.branchName || effectiveTrendBranchKey} to visualize its Yes/No compliance pie chart and trend.
+            </p>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  onStartAuditForBranch(
+                    selectedTrendBranchRow?.branchName || effectiveTrendBranchKey
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3.5 h-8 text-xs font-semibold text-white bg-red-700 hover:bg-red-800 rounded-md transition-colors"
+              >
+                <FilePlus2 className="w-3.5 h-3.5" />
+                Start Audit for{' '}
+                {selectedTrendBranchRow?.branchName || effectiveTrendBranchKey}
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="p-5 space-y-4">
+            <div
+              className={`grid grid-cols-1 ${
+                trendChartView === 'combined' ? 'lg:grid-cols-12' : 'lg:grid-cols-12'
+              } gap-5 items-stretch`}
+            >
+              {/* Left / Primary Card: Yes / No Ratio Pie Chart */}
+              <div
+                className={`${
+                  trendChartView === 'combined'
+                    ? 'lg:col-span-5'
+                    : 'lg:col-span-6'
+                } bg-slate-50/70 border border-slate-200 rounded-xl p-4 flex flex-col justify-between space-y-3`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                      Yes / No Compliance Pie Chart
+                    </h3>
+                    <p className="text-[11px] text-slate-500 mt-0.5">
+                      {activePieMetrics.scopeLabel}
+                    </p>
+                  </div>
+
+                  <select
+                    aria-label="Filter Yes/No pie chart by inspection"
+                    value={
+                      activePieMetrics.matchedPoint
+                        ? activePieMetrics.matchedPoint.id
+                        : 'ALL_10'
+                    }
+                    onChange={(e) => setSelectedPieAuditId(e.target.value)}
+                    className="h-7 px-2 text-[11px] font-medium bg-white border border-slate-300 rounded-md text-slate-800 focus:outline-none focus:border-red-700"
+                  >
+                    <option value="ALL_10">
+                      All Last {lastTenTrendPoints.length} Audits Combined
+                    </option>
+                    {[...lastTenTrendPoints].reverse().map((pt) => (
+                      <option key={pt.id} value={pt.id}>
+                        {pt.axisLabel} ({pt.complianceRate}% · {pt.yes}Y/{pt.no}N)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* PieChart Canvas */}
+                <div className="h-56 w-full relative">
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={activePieMetrics.slices}
+                        dataKey="value"
+                        nameKey="name"
+                        cx="50%"
+                        cy="50%"
+                        outerRadius={84}
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                        isAnimationActive={false}
+                        labelLine={false}
+                        label={({
+                          cx,
+                          cy,
+                          midAngle,
+                          innerRadius,
+                          outerRadius,
+                          index,
+                        }) => {
+                          const slice = activePieMetrics.slices[index];
+                          if (!slice || slice.value === 0 || activePieMetrics.applicable === 0) {
+                            return null;
+                          }
+                          const RADIAN = Math.PI / 180;
+                          const radius =
+                            Number(innerRadius) +
+                            (Number(outerRadius) - Number(innerRadius)) * 0.55;
+                          const x =
+                            Number(cx) +
+                            radius * Math.cos(-Number(midAngle) * RADIAN);
+                          const y =
+                            Number(cy) +
+                            radius * Math.sin(-Number(midAngle) * RADIAN);
+                          return (
+                            <text
+                              x={x}
+                              y={y}
+                              fill="#ffffff"
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              className="text-[11px] font-bold font-mono"
+                            >
+                              {slice.shortName} {slice.percentage}%
+                            </text>
+                          );
+                        }}
+                      >
+                        {activePieMetrics.slices.map((entry) => (
+                          <Cell key={entry.name} fill={entry.color} />
+                        ))}
+                      </Pie>
+                      <Tooltip
+                        content={({ active, payload }) => {
+                          if (!active || !payload || payload.length === 0) {
+                            return null;
+                          }
+                          const item = payload[0].payload as (typeof activePieMetrics.slices)[number];
+                          return (
+                            <div className="bg-slate-950 text-white px-3 py-2 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1">
+                              <div className="font-semibold text-white">
+                                {item.name}
+                              </div>
+                              <div className="font-mono text-slate-200 tabular-nums">
+                                {item.value} items ({item.percentage}%)
+                              </div>
+                              <div className="text-[11px] text-slate-400 border-t border-slate-800 pt-1 font-mono tabular-nums">
+                                Ratio: {activePieMetrics.yes} Yes /{' '}
+                                {activePieMetrics.no} No (
+                                {activePieMetrics.ratioText})
+                              </div>
+                            </div>
+                          );
+                        }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                </div>
+
+                {/* Pie Chart Legend & Summary Metrics */}
+                <div className="grid grid-cols-3 divide-x divide-slate-200 bg-white border border-slate-200 rounded-lg text-center">
+                  <div className="p-2.5">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+                      <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 inline-block" />
+                      Yes (Complied)
+                    </div>
+                    <div className="text-sm font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
+                      {activePieMetrics.yes} ({activePieMetrics.yesPct}%)
+                    </div>
+                  </div>
+                  <div className="p-2.5">
+                    <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+                      <span className="w-2.5 h-2.5 rounded-full bg-red-600 inline-block" />
+                      No (Deviations)
+                    </div>
+                    <div className="text-sm font-bold font-mono tabular-nums text-red-700 mt-0.5">
+                      {activePieMetrics.no} ({activePieMetrics.noPct}%)
+                    </div>
+                  </div>
+                  <div className="p-2.5">
+                    <div className="text-[11px] font-semibold text-slate-600">
+                      Score &amp; Ratio
+                    </div>
+                    <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
+                      {activePieMetrics.tenPtScore}/10 · {activePieMetrics.ratioText}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Card: Either 10-Inspection Compliance Rate Trend OR Per-Inspection Yes/No Table */}
+              {trendChartView === 'combined' ? (
+                <div className="lg:col-span-7 border border-slate-200 rounded-xl p-4 flex flex-col justify-between space-y-3 bg-white">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                    <div className="flex flex-wrap items-center gap-4">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800">
+                        <span className="w-3 h-0.5 bg-red-700 inline-block" />
+                        Compliance Rate Trend (%)
+                      </span>
+                      <span className="inline-flex items-center gap-1.5 text-emerald-700">
+                        <span className="w-3 border-t border-dashed border-emerald-600 inline-block" />
+                        85% Target Benchmark
+                      </span>
+                    </div>
+                    <div className="font-mono text-[11px] text-slate-500 tabular-nums">
+                      Showing {lastTenTrendPoints.length} of last 10 inspections (oldest → newest)
+                    </div>
+                  </div>
+
+                  <div className="h-64 w-full">
+                    <ResponsiveContainer width="100%" height="100%">
+                      <AreaChart
+                        data={lastTenTrendPoints}
+                        margin={{ top: 10, right: 16, left: -8, bottom: 4 }}
+                      >
+                        <defs>
+                          <linearGradient
+                            id="complianceRateFill"
+                            x1="0"
+                            y1="0"
+                            x2="0"
+                            y2="1"
+                          >
+                            <stop
+                              offset="5%"
+                              stopColor="#b91c1c"
+                              stopOpacity={0.18}
+                            />
+                            <stop
+                              offset="95%"
+                              stopColor="#b91c1c"
+                              stopOpacity={0.01}
+                            />
+                          </linearGradient>
+                        </defs>
+                        <CartesianGrid
+                          strokeDasharray="3 3"
+                          vertical={false}
+                          stroke="#e2e8f0"
+                        />
+                        <XAxis
+                          dataKey="axisLabel"
+                          tick={{ fontSize: 11, fill: '#475569' }}
+                          tickLine={false}
+                          axisLine={{ stroke: '#cbd5e1' }}
+                        />
+                        <YAxis
+                          domain={[0, 100]}
+                          tickFormatter={(v) => `${v}%`}
+                          tick={{ fontSize: 11, fill: '#475569' }}
+                          tickLine={false}
+                          axisLine={false}
+                          width={44}
+                        />
+                        <Tooltip
+                          content={({ active, payload }) => {
+                            if (!active || !payload || payload.length === 0) {
+                              return null;
+                            }
+                            const pt = payload[0].payload as (typeof lastTenTrendPoints)[number];
+                            const st = getComplianceStatus(pt.complianceRate);
+                            return (
+                              <div className="bg-slate-950 text-white px-3.5 py-2.5 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1.5 min-w-[230px]">
+                                <div className="flex items-center justify-between gap-3 border-b border-slate-800 pb-1.5">
+                                  <span className="font-mono font-bold text-white">
+                                    {pt.reportNo}
+                                  </span>
+                                  <span className="text-slate-400 tabular-nums">
+                                    {pt.dateDisplay}
+                                  </span>
+                                </div>
+                                <div className="flex items-baseline justify-between gap-3">
+                                  <span className="text-slate-300">
+                                    Compliance Rate:
+                                  </span>
+                                  <span className="font-mono font-bold text-sm text-white tabular-nums">
+                                    {pt.complianceRate}% ({pt.tenPtScore}/10 pts ·{' '}
+                                    {st.label})
+                                  </span>
+                                </div>
+                                <div className="flex items-baseline justify-between gap-3">
+                                  <span className="text-slate-300">
+                                    Yes / No Ratio:
+                                  </span>
+                                  <span className="font-mono font-semibold text-emerald-400 tabular-nums">
+                                    {pt.yesNoRatioText}
+                                  </span>
+                                </div>
+                                <div className="flex items-baseline justify-between gap-3 text-[11px] text-slate-400 pt-0.5">
+                                  <span>Inspector:</span>
+                                  <span className="truncate max-w-[150px] text-slate-200">
+                                    {pt.inspectedBy}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          }}
+                        />
+                        <ReferenceLine
+                          y={85}
+                          stroke="#059669"
+                          strokeDasharray="4 4"
+                          strokeWidth={1.5}
+                        />
+                        <Area
+                          type="monotone"
+                          dataKey="complianceRate"
+                          name="Compliance Rate (%)"
+                          stroke="#b91c1c"
+                          strokeWidth={2.5}
+                          fill="url(#complianceRateFill)"
+                          dot={{
+                            r: 4,
+                            fill: '#b91c1c',
+                            stroke: '#ffffff',
+                            strokeWidth: 1.5,
+                          }}
+                          activeDot={{
+                            r: 6,
+                            fill: '#991b1b',
+                            stroke: '#ffffff',
+                            strokeWidth: 2,
+                          }}
+                        />
+                      </AreaChart>
+                    </ResponsiveContainer>
+                  </div>
+                </div>
+              ) : (
+                <div className="lg:col-span-6 border border-slate-200 rounded-xl overflow-hidden bg-white flex flex-col justify-between">
+                  <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/60 flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
+                        Last {lastTenTrendPoints.length} Inspections — Yes / No Breakdown
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Click any inspection row to load its Yes/No slice in the Pie Chart
+                      </p>
+                    </div>
+                    {selectedPieAuditId !== 'ALL_10' && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedPieAuditId('ALL_10')}
+                        className="px-2.5 h-7 text-[11px] font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md"
+                      >
+                        Show All {lastTenTrendPoints.length} Combined
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="divide-y divide-slate-200 max-h-72 overflow-y-auto text-xs">
+                    {[...lastTenTrendPoints].reverse().map((pt) => {
+                      const isSelected = selectedPieAuditId === pt.id;
+                      return (
+                        <button
+                          key={pt.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedPieAuditId(
+                              isSelected ? 'ALL_10' : pt.id
+                            )
+                          }
+                          className={`w-full px-4 py-2.5 text-left flex items-center justify-between gap-3 transition-colors ${
+                            isSelected
+                              ? 'bg-red-50/70'
+                              : 'hover:bg-slate-50'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold text-slate-900 truncate">
+                              {pt.reportNo}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {pt.dateDisplay} · {pt.inspectedBy}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums">
+                            <span className="text-emerald-700 font-semibold">
+                              {pt.yes} Yes
+                            </span>
+                            <span className="text-red-700 font-semibold">
+                              {pt.no} No
+                            </span>
+                            <span className="font-bold text-slate-900 w-24 text-right">
+                              {pt.complianceRate}% ({pt.tenPtScore}/10)
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Main Ranked Branch Compliance Table & Expandable Branch Reports */}
       <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">

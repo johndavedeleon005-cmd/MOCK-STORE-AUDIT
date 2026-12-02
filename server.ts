@@ -6,34 +6,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
-interface DeviationInput {
-  itemNumber: number;
-  sectionCode: string;
-  sectionTitle: string;
-  itemText: string;
-  recordedDeviation: string;
-  recordedCorrectiveAction: string;
-}
-
-interface DeviationSuggestionOutput {
-  itemNumber: number;
-  rootCauseHint: string;
-  recommendedAction: string;
-  preventiveMeasure: string;
-}
 
 function sanitizeText(value: unknown, maxLen: number): string {
   if (typeof value !== 'string') return '';
   return value.trim().slice(0, maxLen);
 }
 
-const TOTAL_CHECKLIST_ITEMS = 50;
+const TOTAL_CHECKLIST_ITEMS = 38;
 
 // ============================================================================
 // Username + PIN Account Authentication (Server-Side Hashed Verification)
@@ -252,33 +235,6 @@ function recordAuthFailure(key: string): void {
 
 function clearAuthFailures(key: string): void {
   authFailureAttempts.delete(key);
-}
-
-function validateDeviations(raw: unknown): DeviationInput[] | null {
-  if (!Array.isArray(raw)) return null;
-  if (raw.length > TOTAL_CHECKLIST_ITEMS) return null;
-
-  const validated: DeviationInput[] = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== 'object') return null;
-    const obj = entry as Record<string, unknown>;
-    const itemNumber = Number(obj.itemNumber);
-    if (!Number.isInteger(itemNumber) || itemNumber < 1 || itemNumber > TOTAL_CHECKLIST_ITEMS) {
-      return null;
-    }
-    const itemText = sanitizeText(obj.itemText, 500);
-    if (!itemText) return null;
-
-    validated.push({
-      itemNumber,
-      sectionCode: sanitizeText(obj.sectionCode, 10),
-      sectionTitle: sanitizeText(obj.sectionTitle, 160),
-      itemText,
-      recordedDeviation: sanitizeText(obj.recordedDeviation, 1000),
-      recordedCorrectiveAction: sanitizeText(obj.recordedCorrectiveAction, 1000),
-    });
-  }
-  return validated;
 }
 
 interface ServerCloudStore {
@@ -1728,7 +1684,7 @@ async function startServer() {
       ? cloudStore.history[reportId]
       : [];
     const filtered = existingList.filter((item) => item.id !== entryId);
-    const nextList = [sanitizedEntry, ...filtered].slice(0, 40);
+    const nextList = [sanitizedEntry, ...filtered].slice(0, 200);
     cloudStore.history[reportId] = nextList;
     schedulePersistCloudStore();
     broadcastCloudEvent({
@@ -1776,239 +1732,131 @@ async function startServer() {
     res.json({ ok: true, id: shareId, data: cloudStore.shareLinks[shareId] });
   });
 
-  app.post('/api/ai/deviation-suggestions', async (req, res) => {
+  // ==========================================================================
+  // EmailJS Automated Report Summary Delivery Routes
+  // ==========================================================================
+  app.get('/api/email/status', (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = token ? verifySessionToken(token) : null;
+    if (!verified) {
+      res.status(401).json({ ok: false, error: 'Authentication required.' });
+      return;
+    }
+    const serviceId = process.env.EMAILJS_SERVICE_ID?.trim() || '';
+    const templateId = process.env.EMAILJS_TEMPLATE_ID?.trim() || '';
+    const publicKey = process.env.EMAILJS_PUBLIC_KEY?.trim() || '';
+    res.json({
+      ok: true,
+      configured: Boolean(serviceId && templateId && publicKey),
+    });
+  });
+
+  app.post('/api/email/send', async (req, res) => {
+    const token = extractBearerToken(req);
+    const verified = token ? verifySessionToken(token) : null;
+    if (!verified) {
+      res.status(401).json({
+        ok: false,
+        error: 'Session authentication is required to send automated emails.',
+      });
+      return;
+    }
+
+    const serviceId = process.env.EMAILJS_SERVICE_ID?.trim() || '';
+    const templateId = process.env.EMAILJS_TEMPLATE_ID?.trim() || '';
+    const publicKey = process.env.EMAILJS_PUBLIC_KEY?.trim() || '';
+    const privateKey = process.env.EMAILJS_PRIVATE_KEY?.trim() || '';
+
+    if (!serviceId || !templateId || !publicKey) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'EmailJS is not configured on the server yet. Set EMAILJS_SERVICE_ID, EMAILJS_TEMPLATE_ID, and EMAILJS_PUBLIC_KEY in Secrets (.env), or use Gmail delivery.',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      !body.templateParams ||
+      typeof body.templateParams !== 'object'
+    ) {
+      res.status(400).json({ ok: false, error: 'Invalid email request payload.' });
+      return;
+    }
+
+    const rawParams = body.templateParams as Record<string, unknown>;
+    const toEmail = sanitizeText(rawParams.to_email, 600);
+    if (!toEmail) {
+      res.status(400).json({ ok: false, error: 'Recipient email address is required.' });
+      return;
+    }
+
+    const sanitizedTemplateParams: Record<string, string | number> = {
+      to_email: toEmail,
+      cc_email: sanitizeText(rawParams.cc_email, 600),
+      subject: sanitizeText(rawParams.subject, 240),
+      report_no: sanitizeText(rawParams.report_no, 120),
+      store_location: sanitizeText(rawParams.store_location, 200),
+      inspection_date: sanitizeText(rawParams.inspection_date, 80),
+      inspection_time: sanitizeText(rawParams.inspection_time, 80),
+      inspected_by: sanitizeText(rawParams.inspected_by, 160),
+      compliance_score: sanitizeText(rawParams.compliance_score, 80),
+      compliance_score_pct: sanitizeText(rawParams.compliance_score_pct, 40),
+      compliance_score_10pt: sanitizeText(rawParams.compliance_score_10pt, 40),
+      items_checked: sanitizeText(rawParams.items_checked, 60),
+      yes_count: Number(rawParams.yes_count) || 0,
+      no_count: Number(rawParams.no_count) || 0,
+      na_count: Number(rawParams.na_count) || 0,
+      photo_count: Number(rawParams.photo_count) || 0,
+      deviations_count: Number(rawParams.deviations_count) || 0,
+      sender_note: sanitizeText(rawParams.sender_note, 1500),
+      deviations_text: sanitizeText(rawParams.deviations_text, 25000),
+      summary_text: sanitizeText(rawParams.summary_text, 30000),
+      message: sanitizeText(rawParams.message, 30000),
+      message_html: sanitizeText(rawParams.message_html, 60000),
+    };
+
     try {
-      const apiKey = process.env.GEMINI_API_KEY?.trim();
-      if (!apiKey) {
-        res.status(500).json({
-          error:
-            'GEMINI_API_KEY is not configured on the server. Add it in Secrets to generate AI deviation suggestions.',
-        });
-        return;
-      }
-
-      const body = req.body as Record<string, unknown> | undefined;
-      if (!body || typeof body !== 'object') {
-        res.status(400).json({ error: 'Invalid request payload.' });
-        return;
-      }
-
-      const deviations = validateDeviations(body.deviations);
-      if (deviations === null) {
-        res.status(400).json({
-          error:
-            `Invalid deviations list. Expected an array of up to ${TOTAL_CHECKLIST_ITEMS} valid checklist items.`,
-        });
-        return;
-      }
-
-      const storeLocation =
-        sanitizeText(body.storeLocation, 200) || 'Store Branch';
-      const dateOfInspection = sanitizeText(body.dateOfInspection, 40) || 'N/A';
-      const reportNo = sanitizeText(body.reportNo, 120) || 'IQAF-005';
-      const complianceRateRaw = body.complianceRate;
-      const complianceRate =
-        typeof complianceRateRaw === 'number' &&
-        Number.isFinite(complianceRateRaw) &&
-        complianceRateRaw >= 0 &&
-        complianceRateRaw <= 100
-          ? Math.round(complianceRateRaw)
-          : null;
-      const totalChecked =
-        typeof body.totalChecked === 'number' && Number.isFinite(body.totalChecked)
-          ? Math.max(0, Math.min(TOTAL_CHECKLIST_ITEMS, Math.round(body.totalChecked)))
-          : 0;
-      const yesCount =
-        typeof body.yesCount === 'number' && Number.isFinite(body.yesCount)
-          ? Math.max(0, Math.min(TOTAL_CHECKLIST_ITEMS, Math.round(body.yesCount)))
-          : 0;
-
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
-
-      if (deviations.length === 0) {
-        const summaryPrompt = `You are a Food Safety & Restaurant Quality Assurance Specialist writing a brief executive summary for a store inspection email report based on IQAF-005.
-Store: ${storeLocation}
-Report No.: ${reportNo}
-Inspection Date: ${dateOfInspection}
-Items Checked: ${totalChecked} / ${TOTAL_CHECKLIST_ITEMS}
-Complied (Yes): ${yesCount}
-Compliance Score: ${complianceRate !== null ? `${complianceRate}%` : 'N/A'}
-Deviations (No): 0
-
-Write a concise, professional 2-sentence QA email note acknowledging zero recorded deviations and encouraging continued adherence to food safety and sanitation standards.`;
-
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: summaryPrompt,
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                overallEmailNote: {
-                  type: Type.STRING,
-                  description:
-                    'Concise 2-sentence professional QA summary for the email report.',
-                },
-              },
-              required: ['overallEmailNote'],
-            },
-          },
-        });
-
-        const parsed = JSON.parse(response.text || '{}') as {
-          overallEmailNote?: string;
-        };
-
-        res.json({
-          overallEmailNote:
-            sanitizeText(parsed.overallEmailNote, 800) ||
-            'All applicable inspected items complied with IQAF-005 standards with zero deviations logged.',
-          suggestions: [],
-          generatedAt: new Date().toISOString(),
-        });
-        return;
-      }
-
-      const deviationsBlock = deviations
-        .map(
-          (d) =>
-            `- Item #${d.itemNumber} [Section ${d.sectionCode}: ${d.sectionTitle}]
-  Checklist Requirement: ${d.itemText}
-  Recorded Findings: ${d.recordedDeviation || '(Not yet detailed by inspector)'}
-  Recorded Corrective Action: ${d.recordedCorrectiveAction || '(None recorded yet)'}`
-        )
-        .join('\n\n');
-
-      const prompt = `You are a Senior Food Safety & Restaurant Quality Assurance Auditor reviewing an IQAF-005 Store Inspection Report before it is emailed to store management and the Area Manager.
-
-Inspection Context:
-- Store Location: ${storeLocation}
-- Report No.: ${reportNo}
-- Inspection Date: ${dateOfInspection}
-- Items Checked: ${totalChecked} / ${TOTAL_CHECKLIST_ITEMS}
-- Compliance Score: ${complianceRate !== null ? `${complianceRate}%` : 'N/A'}
-- Total Deviations (No): ${deviations.length}
-
-Deviations Requiring Email-Only Recommendations:
-${deviationsBlock}
-
-Instructions:
-1. Provide an "overallEmailNote": 2 to 3 crisp, actionable sentences summarizing overall compliance posture and top immediate priorities for the branch team and Area Manager.
-2. Provide a "suggestions" array with EXACTLY ONE entry per listed deviation itemNumber (preserve each itemNumber exactly).
-3. For each deviation, provide practical, specific restaurant food-safety/QA guidance:
-   - "rootCauseHint": 1 concise sentence identifying the likely operational gap or food-safety risk.
-   - "recommendedAction": 1 to 2 concrete immediate corrective steps the shift/store manager should execute (complementing any recorded corrective action without repeating it verbatim).
-   - "preventiveMeasure": 1 practical recurring control, log, or coaching habit to prevent recurrence.
-4. Keep every field concise, professional, and directly usable in an email report. No markdown bullets or asterisks.`;
-
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: prompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              overallEmailNote: {
-                type: Type.STRING,
-                description:
-                  '2-3 sentence executive QA summary for the email report.',
-              },
-              suggestions: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    itemNumber: {
-                      type: Type.INTEGER,
-                      description: 'Exact checklist item number.',
-                    },
-                    rootCauseHint: {
-                      type: Type.STRING,
-                      description: 'Concise food-safety risk or root cause.',
-                    },
-                    recommendedAction: {
-                      type: Type.STRING,
-                      description: 'Specific immediate corrective recommendation.',
-                    },
-                    preventiveMeasure: {
-                      type: Type.STRING,
-                      description: 'Ongoing preventive control to avoid recurrence.',
-                    },
-                  },
-                  required: [
-                    'itemNumber',
-                    'rootCauseHint',
-                    'recommendedAction',
-                    'preventiveMeasure',
-                  ],
-                },
-              },
-            },
-            required: ['overallEmailNote', 'suggestions'],
-          },
-        },
-      });
-
-      const rawText = response.text;
-      if (!rawText) {
-        res.status(502).json({
-          error: 'AI model returned an empty response. Please try again.',
-        });
-        return;
-      }
-
-      const parsed = JSON.parse(rawText) as {
-        overallEmailNote?: string;
-        suggestions?: unknown[];
+      const emailJsPayload: Record<string, unknown> = {
+        service_id: serviceId,
+        template_id: templateId,
+        user_id: publicKey,
+        template_params: sanitizedTemplateParams,
       };
-
-      const validItemNumbers = new Set(deviations.map((d) => d.itemNumber));
-      const suggestionMap = new Map<number, DeviationSuggestionOutput>();
-
-      if (Array.isArray(parsed.suggestions)) {
-        for (const entry of parsed.suggestions) {
-          if (!entry || typeof entry !== 'object') continue;
-          const obj = entry as Record<string, unknown>;
-          const num = Number(obj.itemNumber);
-          if (!validItemNumbers.has(num)) continue;
-          suggestionMap.set(num, {
-            itemNumber: num,
-            rootCauseHint: sanitizeText(obj.rootCauseHint, 500),
-            recommendedAction: sanitizeText(obj.recommendedAction, 700),
-            preventiveMeasure: sanitizeText(obj.preventiveMeasure, 500),
-          });
-        }
+      if (privateKey) {
+        emailJsPayload.accessToken = privateKey;
       }
 
-      const orderedSuggestions: DeviationSuggestionOutput[] = [];
-      for (const dev of deviations) {
-        const match = suggestionMap.get(dev.itemNumber);
-        if (match) {
-          orderedSuggestions.push(match);
-        }
+      const upstream = await fetch('https://api.emailjs.com/api/v1.0/email/send', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(emailJsPayload),
+      });
+
+      const responseText = await upstream.text();
+      if (!upstream.ok) {
+        res.status(502).json({
+          ok: false,
+          error: `EmailJS delivery failed (HTTP ${upstream.status}): ${responseText.slice(0, 240) || 'Upstream error'}`,
+        });
+        return;
       }
 
       res.json({
-        overallEmailNote: sanitizeText(parsed.overallEmailNote, 1000),
-        suggestions: orderedSuggestions,
-        generatedAt: new Date().toISOString(),
+        ok: true,
+        provider: 'emailjs',
+        messageId: `emailjs-${Date.now()}`,
       });
-    } catch (error) {
-      const message =
-        error instanceof Error
-          ? error.message
-          : 'Failed to generate AI deviation suggestions.';
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Network error contacting EmailJS';
       res.status(502).json({
-        error: `AI suggestion generation failed: ${message}`,
+        ok: false,
+        error: `Could not reach EmailJS service: ${msg}`,
       });
     }
   });

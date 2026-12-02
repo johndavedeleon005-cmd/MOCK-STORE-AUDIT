@@ -513,6 +513,82 @@ export async function deleteStoredPhotoFromDb(photoId: string): Promise<void> {
   });
 }
 
+const SIGN_OFF_ROLE_LABELS: Record<keyof InspectionReport['signOffs'], string> = {
+  performedBy: 'Performed By',
+  acknowledgedBy: 'Acknowledged By',
+  notedBy: 'Noted By',
+  reviewedBy: 'Reviewed By',
+  approvedBy: 'Approved By',
+};
+
+function clipHistorySnippet(text: string, maxLen = 40): string {
+  const clean = text.trim().replace(/\s+/g, ' ');
+  if (!clean) return 'Cleared';
+  return clean.length > maxLen ? `${clean.slice(0, maxLen)}…` : clean;
+}
+
+export function hasReportMeaningfulDifference(
+  current: InspectionReport,
+  previous?: InspectionReport | null
+): boolean {
+  if (!previous) return true;
+
+  if (
+    (current.meta.storeLocation || '') !== (previous.meta.storeLocation || '') ||
+    (current.meta.dateOfInspection || '') !==
+      (previous.meta.dateOfInspection || '') ||
+    (current.meta.timeOfInspection || '') !==
+      (previous.meta.timeOfInspection || '') ||
+    (current.meta.timeOfInspectionEnded || '') !==
+      (previous.meta.timeOfInspectionEnded || '') ||
+    (current.meta.inspectedBy || '') !== (previous.meta.inspectedBy || '') ||
+    (current.meta.reportSequence ?? 1) !== (previous.meta.reportSequence ?? 1)
+  ) {
+    return true;
+  }
+
+  for (const item of ALL_CHECKLIST_ITEMS) {
+    const currR = current.responses[item.number] ?? createEmptyResponse();
+    const prevR = previous.responses[item.number] ?? createEmptyResponse();
+    if (
+      currR.complied !== prevR.complied ||
+      currR.deviation.trim() !== prevR.deviation.trim() ||
+      currR.correctiveAction.trim() !== prevR.correctiveAction.trim() ||
+      currR.photos.length !== prevR.photos.length
+    ) {
+      return true;
+    }
+    for (let i = 0; i < currR.photos.length; i++) {
+      const cp = currR.photos[i];
+      const pp = prevR.photos[i];
+      if (
+        !pp ||
+        cp.id !== pp.id ||
+        (cp.caption || '').trim() !== (pp.caption || '').trim()
+      ) {
+        return true;
+      }
+    }
+  }
+
+  const signOffKeys = Object.keys(
+    SIGN_OFF_ROLE_LABELS
+  ) as Array<keyof InspectionReport['signOffs']>;
+  for (const roleKey of signOffKeys) {
+    const currS = current.signOffs?.[roleKey];
+    const prevS = previous.signOffs?.[roleKey];
+    if (
+      (currS?.printedName || '').trim() !== (prevS?.printedName || '').trim() ||
+      (currS?.date || '') !== (prevS?.date || '') ||
+      (currS?.signatureDataUrl || null) !== (prevS?.signatureDataUrl || null)
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 export function summarizeReportDifferenceForHistory(
   current: InspectionReport,
   previous?: InspectionReport | null
@@ -521,61 +597,174 @@ export function summarizeReportDifferenceForHistory(
     return 'Checklist version snapshot recorded';
   }
   const changes: string[] = [];
+
   if (
     (current.meta.storeLocation || '') !== (previous.meta.storeLocation || '')
   ) {
-    changes.push(`Branch → ${current.meta.storeLocation || 'Cleared'}`);
+    changes.push(
+      `Branch: ${previous.meta.storeLocation || 'None'} → ${current.meta.storeLocation || 'Cleared'}`
+    );
   }
   if (
     (current.meta.dateOfInspection || '') !==
     (previous.meta.dateOfInspection || '')
   ) {
-    changes.push(`Date → ${current.meta.dateOfInspection || 'Cleared'}`);
+    changes.push(
+      `Date: ${previous.meta.dateOfInspection || 'None'} → ${current.meta.dateOfInspection || 'Cleared'}`
+    );
+  }
+  if (
+    (current.meta.timeOfInspection || '') !==
+    (previous.meta.timeOfInspection || '')
+  ) {
+    changes.push(
+      `Start Time: ${previous.meta.timeOfInspection || 'None'} → ${current.meta.timeOfInspection || 'Cleared'}`
+    );
+  }
+  if (
+    (current.meta.timeOfInspectionEnded || '') !==
+    (previous.meta.timeOfInspectionEnded || '')
+  ) {
+    changes.push(
+      `Time Ended: ${previous.meta.timeOfInspectionEnded || 'None'} → ${current.meta.timeOfInspectionEnded || 'Cleared'}`
+    );
   }
   if (
     (current.meta.inspectedBy || '') !== (previous.meta.inspectedBy || '')
   ) {
-    changes.push(`Inspector → ${current.meta.inspectedBy || 'Cleared'}`);
+    changes.push(
+      `Inspected By: ${previous.meta.inspectedBy || 'None'} → ${current.meta.inspectedBy || 'Cleared'}`
+    );
+  }
+  if (
+    (current.meta.reportSequence ?? 1) !== (previous.meta.reportSequence ?? 1)
+  ) {
+    changes.push(
+      `Report Seq: #${previous.meta.reportSequence ?? 1} → #${current.meta.reportSequence ?? 1}`
+    );
   }
 
-  const answerChangedItems: number[] = [];
-  const noteChangedItems: number[] = [];
-  const photoChangedItems: number[] = [];
+  const answerChanges: string[] = [];
+  const deviationChanges: string[] = [];
+  const actionChanges: string[] = [];
+  const photoChanges: string[] = [];
+  const captionChanges: string[] = [];
 
   for (const item of ALL_CHECKLIST_ITEMS) {
     const currR = current.responses[item.number] ?? createEmptyResponse();
     const prevR = previous.responses[item.number] ?? createEmptyResponse();
+
     if (currR.complied !== prevR.complied) {
-      answerChangedItems.push(item.number);
+      answerChanges.push(
+        `#${item.number} (${prevR.complied || 'Blank'} → ${currR.complied || 'Cleared'})`
+      );
     }
-    if (
-      currR.deviation.trim() !== prevR.deviation.trim() ||
-      currR.correctiveAction.trim() !== prevR.correctiveAction.trim()
-    ) {
-      noteChangedItems.push(item.number);
+    if (currR.deviation.trim() !== prevR.deviation.trim()) {
+      deviationChanges.push(
+        `#${item.number} ("${clipHistorySnippet(currR.deviation)}")`
+      );
     }
-    if (currR.photos.length !== prevR.photos.length) {
-      photoChangedItems.push(item.number);
+    if (currR.correctiveAction.trim() !== prevR.correctiveAction.trim()) {
+      actionChanges.push(
+        `#${item.number} ("${clipHistorySnippet(currR.correctiveAction)}")`
+      );
+    }
+
+    const prevPhotoMap = new Map(prevR.photos.map((p) => [p.id, p]));
+    const currPhotoMap = new Map(currR.photos.map((p) => [p.id, p]));
+    let addedCount = 0;
+    let removedCount = 0;
+
+    for (const [pid, cp] of currPhotoMap.entries()) {
+      const pp = prevPhotoMap.get(pid);
+      if (!pp) {
+        addedCount++;
+      } else if ((cp.caption || '').trim() !== (pp.caption || '').trim()) {
+        captionChanges.push(
+          `#${item.number} ("${clipHistorySnippet(cp.caption || '')}")`
+        );
+      }
+    }
+    for (const pid of prevPhotoMap.keys()) {
+      if (!currPhotoMap.has(pid)) {
+        removedCount++;
+      }
+    }
+
+    if (addedCount > 0 && removedCount > 0) {
+      photoChanges.push(
+        `#${item.number} (+${addedCount}/-${removedCount} photos)`
+      );
+    } else if (addedCount > 0) {
+      photoChanges.push(
+        `#${item.number} (+${addedCount} ${addedCount === 1 ? 'photo' : 'photos'})`
+      );
+    } else if (removedCount > 0) {
+      photoChanges.push(
+        `#${item.number} (-${removedCount} ${removedCount === 1 ? 'photo' : 'photos'})`
+      );
     }
   }
 
-  if (answerChangedItems.length > 0) {
-    const sample = answerChangedItems.slice(0, 4).map((n) => `#${n}`).join(', ');
+  if (answerChanges.length > 0) {
+    const sample = answerChanges.slice(0, 5).join(', ');
     changes.push(
-      `Answers updated (${sample}${answerChangedItems.length > 4 ? ` +${answerChangedItems.length - 4} more` : ''})`
+      `Status: ${sample}${answerChanges.length > 5 ? ` +${answerChanges.length - 5} more` : ''}`
     );
   }
-  if (noteChangedItems.length > 0) {
-    const sample = noteChangedItems.slice(0, 3).map((n) => `#${n}`).join(', ');
+  if (deviationChanges.length > 0) {
+    const sample = deviationChanges.slice(0, 3).join(', ');
     changes.push(
-      `Notes updated (${sample}${noteChangedItems.length > 3 ? ` +${noteChangedItems.length - 3} more` : ''})`
+      `Deviation: ${sample}${deviationChanges.length > 3 ? ` +${deviationChanges.length - 3} more` : ''}`
     );
   }
-  if (photoChangedItems.length > 0) {
-    const sample = photoChangedItems.slice(0, 3).map((n) => `#${n}`).join(', ');
+  if (actionChanges.length > 0) {
+    const sample = actionChanges.slice(0, 3).join(', ');
     changes.push(
-      `Photos updated (${sample}${photoChangedItems.length > 3 ? ` +${photoChangedItems.length - 3} more` : ''})`
+      `Corrective Action: ${sample}${actionChanges.length > 3 ? ` +${actionChanges.length - 3} more` : ''}`
     );
+  }
+  if (photoChanges.length > 0) {
+    const sample = photoChanges.slice(0, 4).join(', ');
+    changes.push(
+      `Photos: ${sample}${photoChanges.length > 4 ? ` +${photoChanges.length - 4} more` : ''}`
+    );
+  }
+  if (captionChanges.length > 0) {
+    const sample = captionChanges.slice(0, 3).join(', ');
+    changes.push(
+      `Photo Caption: ${sample}${captionChanges.length > 3 ? ` +${captionChanges.length - 3} more` : ''}`
+    );
+  }
+
+  const signOffKeys = Object.keys(
+    SIGN_OFF_ROLE_LABELS
+  ) as Array<keyof InspectionReport['signOffs']>;
+  for (const roleKey of signOffKeys) {
+    const label = SIGN_OFF_ROLE_LABELS[roleKey];
+    const currS = current.signOffs?.[roleKey];
+    const prevS = previous.signOffs?.[roleKey];
+    if (
+      (currS?.printedName || '').trim() !== (prevS?.printedName || '').trim()
+    ) {
+      changes.push(
+        `${label} Name → "${clipHistorySnippet(currS?.printedName || '', 32)}"`
+      );
+    }
+    if ((currS?.date || '') !== (prevS?.date || '')) {
+      changes.push(`${label} Date → ${currS?.date || 'Cleared'}`);
+    }
+    if ((currS?.signatureDataUrl || null) !== (prevS?.signatureDataUrl || null)) {
+      changes.push(
+        `${label} Signature ${
+          !currS?.signatureDataUrl
+            ? 'cleared'
+            : !prevS?.signatureDataUrl
+              ? 'signed'
+              : 'updated'
+        }`
+      );
+    }
   }
 
   return changes.length > 0 ? changes.join(' · ') : 'Checklist snapshot saved';
@@ -613,7 +802,7 @@ export function buildChecklistHistoryEntry(params: {
     reportId: report.id,
     syncVersion,
     savedAtIso: new Date().toISOString(),
-    actorName: actorName || report.meta.inspectedBy || 'Inspector',
+    actorName: actorName.trim() || 'Inspector',
     actionLabel,
     changeSummary: summarizeReportDifferenceForHistory(report, previousReport),
     stats: {
@@ -638,7 +827,7 @@ export async function saveChecklistHistoryEntryToDb(
       const store = tx.objectStore(STORE_HISTORY);
       store.put(entry);
 
-      // Keep at most 40 recent versions per report in IndexedDB
+      // Keep at most 200 recent versions per report in IndexedDB
       if (store.indexNames.contains('by_reportId')) {
         const idxReq = store
           .index('by_reportId')
@@ -649,7 +838,7 @@ export async function saveChecklistHistoryEntryToDb(
           ).sort((a, b) =>
             (b.savedAtIso || '').localeCompare(a.savedAtIso || '')
           );
-          for (const old of allForReport.slice(40)) {
+          for (const old of allForReport.slice(200)) {
             store.delete(old.id);
           }
         };
