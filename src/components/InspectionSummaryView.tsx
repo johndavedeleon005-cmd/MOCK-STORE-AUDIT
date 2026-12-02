@@ -139,6 +139,7 @@ export function InspectionSummaryView({
 
       const applicable = sYes + sNo;
       const score = applicable > 0 ? Math.round((sYes / applicable) * 100) : null;
+      const tenPointScore = score !== null ? Math.round(score / 10) : null;
 
       return {
         code: section.code,
@@ -150,6 +151,7 @@ export function InspectionSummaryView({
         pending: sPending,
         photos: sPhotos,
         score,
+        tenPointScore,
       };
     });
 
@@ -167,6 +169,8 @@ export function InspectionSummaryView({
     const applicable = yes + no;
     const complianceRate =
       applicable > 0 ? Math.round((yes / applicable) * 100) : null;
+    const tenPointScore =
+      complianceRate !== null ? Math.round(complianceRate / 10) : null;
     const progressRate = Math.round((answered / TOTAL_ITEMS_COUNT) * 100);
 
     return {
@@ -177,6 +181,7 @@ export function InspectionSummaryView({
       na,
       applicable,
       complianceRate,
+      tenPointScore,
       progressRate,
       missingNoDetails,
       sectionRows,
@@ -366,8 +371,8 @@ export function InspectionSummaryView({
         </div>
       )}
 
-      {/* 4-Column KPI Summary Strip (Flat hairline dividers, no nested cards) */}
-      <section className="bg-white border border-slate-200 rounded-xl grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 divide-x divide-slate-200">
+      {/* 5-Column KPI Summary Strip (Flat hairline dividers, no nested cards) */}
+      <section className="bg-white border border-slate-200 rounded-xl grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 divide-x divide-slate-200">
         <div className="p-4 sm:p-5">
           <div className="text-xs font-medium text-slate-500">
             Compliance Score
@@ -380,6 +385,32 @@ export function InspectionSummaryView({
           <div className="mt-1 text-xs text-slate-500 tabular-nums">
             {summary.yes} Yes of {summary.applicable} applicable ({summary.na}{' '}
             N/A)
+          </div>
+        </div>
+
+        <div className="p-4 sm:p-5">
+          <div className="text-xs font-medium text-slate-500">
+            10-Point Scoring
+          </div>
+          <div
+            className={`mt-1.5 text-2xl font-bold font-mono tabular-nums ${
+              summary.tenPointScore === null
+                ? 'text-slate-950'
+                : summary.tenPointScore === 10
+                  ? 'text-emerald-700'
+                  : summary.tenPointScore >= 8
+                    ? 'text-amber-700'
+                    : 'text-red-700'
+            }`}
+          >
+            {summary.tenPointScore !== null
+              ? `${summary.tenPointScore} / 10`
+              : '—'}
+          </div>
+          <div className="mt-1 text-xs text-slate-500 tabular-nums">
+            {summary.complianceRate !== null
+              ? `${summary.complianceRate}% rounded to 10pt scale`
+              : '100% rating rounded to 10pt'}
           </div>
         </div>
 
@@ -593,7 +624,8 @@ export function InspectionSummaryView({
                 <th className="py-2.5 px-3 text-right">N/A</th>
                 <th className="py-2.5 px-3 text-right">Pending</th>
                 <th className="py-2.5 px-3 text-right">Photos</th>
-                <th className="py-2.5 px-4 text-right">Score</th>
+                <th className="py-2.5 px-3 text-right">Score (%)</th>
+                <th className="py-2.5 px-4 text-right">10pt Score</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 tabular-nums">
@@ -633,7 +665,7 @@ export function InspectionSummaryView({
                   <td className="py-2.5 px-3 text-right font-mono text-slate-600">
                     {row.photos}
                   </td>
-                  <td className="py-2.5 px-4 text-right font-mono font-semibold">
+                  <td className="py-2.5 px-3 text-right font-mono font-semibold">
                     {row.score === null ? (
                       <span className="text-slate-400">—</span>
                     ) : (
@@ -647,6 +679,23 @@ export function InspectionSummaryView({
                         }
                       >
                         {row.score}%
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-2.5 px-4 text-right font-mono font-semibold">
+                    {row.tenPointScore === null ? (
+                      <span className="text-slate-400">—</span>
+                    ) : (
+                      <span
+                        className={
+                          row.tenPointScore === 10
+                            ? 'text-emerald-700'
+                            : row.tenPointScore >= 8
+                              ? 'text-amber-700'
+                              : 'text-red-700'
+                        }
+                      >
+                        {row.tenPointScore} / 10
                       </span>
                     )}
                   </td>
@@ -674,9 +723,14 @@ export function InspectionSummaryView({
                 <td className="py-2.5 px-3 text-right font-mono">
                   {indexedPhotos.length}
                 </td>
-                <td className="py-2.5 px-4 text-right font-mono">
+                <td className="py-2.5 px-3 text-right font-mono">
                   {summary.complianceRate !== null
                     ? `${summary.complianceRate}%`
+                    : '—'}
+                </td>
+                <td className="py-2.5 px-4 text-right font-mono">
+                  {summary.tenPointScore !== null
+                    ? `${summary.tenPointScore} / 10`
                     : '—'}
                 </td>
               </tr>

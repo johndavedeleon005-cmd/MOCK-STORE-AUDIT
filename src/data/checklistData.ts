@@ -136,30 +136,10 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
       {
         number: 19,
         sectionCode: 'E',
-        text: 'Utensils and equipment are observed to be clean and sanitized before use.',
+        text: 'Utensils and equipment are clean, sanitized, and free from damage.',
       },
       {
         number: 20,
-        sectionCode: 'E',
-        text: 'Metal utensils and equipment are corrosion-resistant (no rust).',
-      },
-      {
-        number: 21,
-        sectionCode: 'E',
-        text: 'Utensils are free from cracks, chipped edges, and discoloration.',
-      },
-      {
-        number: 22,
-        sectionCode: 'E',
-        text: 'Operational equipment has undergone preventive maintenance at the required frequency.',
-      },
-      {
-        number: 23,
-        sectionCode: 'E',
-        text: 'Equipment is calibrated before use, and the calibration schedule is followed.',
-      },
-      {
-        number: 24,
         sectionCode: 'E',
         text: 'Food items have a complete label and cover.',
       },
@@ -170,12 +150,12 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Thawing and Cold Chain Management',
     items: [
       {
-        number: 25,
+        number: 21,
         sectionCode: 'F',
-        text: 'Cold storage units meet the standard temperature requirements.',
+        text: 'Cold storage units meet the standard temperature requirements (Chiller: 0–4°C; Freezer: -18°C or below).',
       },
       {
-        number: 26,
+        number: 22,
         sectionCode: 'F',
         text: 'Frozen raw materials are thawed only in the refrigerator or under cold running water; no room-temperature thawing.',
       },
@@ -186,29 +166,14 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Chemicals and Chemical Storage',
     items: [
       {
-        number: 27,
+        number: 23,
         sectionCode: 'G',
-        text: 'Chemicals are stored below and away from food and food-contact surfaces.',
+        text: 'All chemicals are stored on the lower shelves, away from the food preparation area.',
       },
       {
-        number: 28,
-        sectionCode: 'G',
-        text: 'Liquid chemicals are stored on lower shelves or in spill trays.',
-      },
-      {
-        number: 29,
+        number: 24,
         sectionCode: 'G',
         text: "Spray bottles of diluted chemicals are labeled with the chemical's common name and dilution strength.",
-      },
-      {
-        number: 30,
-        sectionCode: 'G',
-        text: 'Diluted chemicals meet the standard dilution strength.',
-      },
-      {
-        number: 31,
-        sectionCode: 'G',
-        text: 'A master folder of Safety Data Sheets (SDS) for every chemical on-site is accessible.',
       },
     ],
   },
@@ -217,19 +182,19 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Structural and Internal Layout (Facility)',
     items: [
       {
-        number: 32,
+        number: 25,
         sectionCode: 'H',
         text: 'Raw and cooked products are physically separated.',
       },
       {
-        number: 33,
+        number: 26,
         sectionCode: 'H',
         text: 'No standing water or slippery floors.',
       },
       {
-        number: 34,
+        number: 27,
         sectionCode: 'H',
-        text: 'Store front and outer walls are maintained, with no graffiti, dirt, debris, or other foreign material.',
+        text: 'Storefront and outer walls are well-maintained, free from dirt or other foreign materials, and located away from flood-prone areas.',
       },
     ],
   },
@@ -238,12 +203,12 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Drain and Drainage Cover',
     items: [
       {
-        number: 35,
+        number: 28,
         sectionCode: 'I',
         text: 'Wet areas (kitchen) have drains with traps and covers.',
       },
       {
-        number: 36,
+        number: 29,
         sectionCode: 'I',
         text: 'Drains are free-flowing and fitted with traps and grates that block pests and sewer debris.',
       },
@@ -254,7 +219,7 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Pest and Animal Control',
     items: [
       {
-        number: 37,
+        number: 30,
         sectionCode: 'J',
         text: 'No pests or signs of pests (droppings, gnaw marks) in the kitchen and storage areas.',
       },
@@ -265,12 +230,12 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Waste Management',
     items: [
       {
-        number: 38,
+        number: 31,
         sectionCode: 'K',
-        text: 'Waste storage area is physically separated from dining, production, and food-storage zones.',
+        text: 'Waste storage area is clean and physically separated from dining, production, and food-storage zones.',
       },
       {
-        number: 39,
+        number: 32,
         sectionCode: 'K',
         text: 'All disposed items have labels and are placed in an isolated area.',
       },
@@ -281,7 +246,7 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Storage and Transport',
     items: [
       {
-        number: 40,
+        number: 33,
         sectionCode: 'L',
         text: 'FEFO and FIFO are implemented in both stores and warehouse.',
       },
@@ -292,44 +257,19 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Documents and Records',
     items: [
       {
-        number: 41,
+        number: 34,
         sectionCode: 'M',
         text: 'Temperature logs are recorded, updated, and accurate.',
       },
       {
-        number: 42,
+        number: 35,
         sectionCode: 'M',
         text: 'Pest control reports are recorded, updated, and accurate.',
       },
       {
-        number: 43,
+        number: 36,
         sectionCode: 'M',
         text: 'Water testing records are updated.',
-      },
-      {
-        number: 44,
-        sectionCode: 'M',
-        text: 'Equipment calibration is complete and accurate.',
-      },
-      {
-        number: 45,
-        sectionCode: 'M',
-        text: 'PMS records are complete and updated.',
-      },
-      {
-        number: 46,
-        sectionCode: 'M',
-        text: 'NMIS documents are updated and complete.',
-      },
-      {
-        number: 47,
-        sectionCode: 'M',
-        text: 'Sanitary Permit is valid and updated.',
-      },
-      {
-        number: 48,
-        sectionCode: 'M',
-        text: 'Business Permit is valid and updated.',
       },
     ],
   },
@@ -338,12 +278,12 @@ export const CHECKLIST_SECTIONS: ChecklistSectionDef[] = [
     title: 'Customer Service and Compliance',
     items: [
       {
-        number: 49,
+        number: 37,
         sectionCode: 'N',
         text: 'Employees have received training in food safety, hygiene, and grievance handling.',
       },
       {
-        number: 50,
+        number: 38,
         sectionCode: 'N',
         text: 'Emergency contacts and response procedures are clearly posted.',
       },
@@ -467,7 +407,6 @@ export function createSampleInspection(): InspectionReport {
     };
   }
 
-  // 18 failed ('No') items + 34 'Yes' items = 34/52 applicable = 65% compliance (Failed)
   base.responses[1] = {
     complied: 'No',
     deviation: 'Nail polish seen on 2 dining servers during pre-opening check.',
@@ -524,64 +463,50 @@ export function createSampleInspection(): InspectionReport {
       'Shift supervisor updated current-day log and implemented end-of-shift manager sign-off.',
     photos: [],
   };
-  base.responses[21] = {
+  base.responses[19] = {
     complied: 'No',
     deviation: 'Three cracked plastic condiment containers and two chipped ceramic broth bowls found on active line.',
     correctiveAction:
       'Condemned and removed all damaged wares from service immediately; replacement stock requisitioned.',
     photos: [],
   };
-  base.responses[23] = {
-    complied: 'No',
-    deviation: 'Probe thermometer calibration log overdue by 3 weeks; ice-point calibration not performed before shift.',
-    correctiveAction:
-      'Performed ice-point calibration (verified at 0.0°C) and set weekly Monday calibration reminder.',
-    photos: [],
-  };
-  base.responses[25] = {
+  base.responses[21] = {
     complied: 'No',
     deviation:
-      'Chest freezer #1 recorded at -11.4°C (above required -18°C to -23°C range) and vertical chiller #2 at 7.2°C (above 0°C–5°C range).',
+      'Chest freezer #1 recorded at -11.4°C (above required -18°C or below) and vertical chiller #2 at 7.2°C (above 0°C–4°C range).',
     correctiveAction:
-      'Transferred frozen meats to freezer #2 (-20.2°C), adjusted chiller #2 thermostat (re-verified at 4.1°C), and logged maintenance tickets #MT-407 and #MT-408.',
+      'Transferred frozen meats to freezer #2 (-20.2°C), adjusted chiller #2 thermostat (re-verified at 3.8°C), and logged maintenance tickets #MT-407 and #MT-408.',
     photos: [],
   };
-  base.responses[26] = {
+  base.responses[22] = {
     complied: 'No',
     deviation: 'Two trays of frozen beef rolls found thawing on stainless prep counter at ambient room temperature.',
     correctiveAction:
       'Moved trays into chiller immediately after core temp check (3.8°C); re-trained kitchen crew on approved thawing methods.',
     photos: [],
   };
-  base.responses[29] = {
+  base.responses[24] = {
     complied: 'No',
     deviation: 'Two sanitizer spray bottles at dishwashing bay had faded/missing dilution labels.',
     correctiveAction:
       'Replaced bottle labels with waterproof prints indicating chemical name and 200 ppm dilution strength.',
     photos: [],
   };
-  base.responses[31] = {
-    complied: 'No',
-    deviation: 'Master SDS folder missing Safety Data Sheets for newly delivered heavy-duty degreaser and descaler.',
-    correctiveAction:
-      'Requested updated SDS copies from supplier and filed printed sheets in the kitchen master folder within 24 hours.',
-    photos: [],
-  };
-  base.responses[33] = {
+  base.responses[26] = {
     complied: 'No',
     deviation: 'Standing soapy water pooled near dishwashing sink creating a slip hazard.',
     correctiveAction:
       'Squeegeed and mopped floor dry immediately; inspected dish sink hose clamp for slow leak.',
     photos: [],
   };
-  base.responses[40] = {
+  base.responses[33] = {
     complied: 'No',
     deviation: 'Newly delivered hotpot broth bases placed in front of older stock with earlier expiry dates (FEFO not followed).',
     correctiveAction:
       'Re-organized dry shelves by expiry date with date-dots visible and re-briefed receiving staff on FEFO.',
     photos: [],
   };
-  base.responses[41] = {
+  base.responses[34] = {
     complied: 'No',
     deviation: 'Chiller and receiving temperature logs not accomplished for the last 3 shifts.',
     correctiveAction:

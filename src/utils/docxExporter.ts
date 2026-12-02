@@ -986,9 +986,11 @@ export async function exportInspectionToDocx(
 
     const totalApplicable = totalYes + totalNo;
     const totalAnswered = totalYes + totalNo + totalNa;
+    const overallPct =
+      totalApplicable > 0 ? Math.round((totalYes / totalApplicable) * 100) : null;
     const overallScore =
-      totalApplicable > 0
-        ? `${Math.round((totalYes / totalApplicable) * 100)}%`
+      overallPct !== null
+        ? `${overallPct}% (${Math.round(overallPct / 10)} / 10 pts)`
         : '—';
 
     // KPI Grid Table (6 columns)

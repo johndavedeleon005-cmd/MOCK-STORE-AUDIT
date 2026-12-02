@@ -121,6 +121,7 @@ export function ReportPreview({
       const sApplicable = sYes + sNo;
       const score =
         sApplicable > 0 ? Math.round((sYes / sApplicable) * 100) : null;
+      const tenPointScore = score !== null ? Math.round(score / 10) : null;
       return {
         code: section.code,
         title: section.title,
@@ -131,6 +132,7 @@ export function ReportPreview({
         pending: sPending,
         photos: sPhotos,
         score,
+        tenPointScore,
       };
     });
 
@@ -147,6 +149,8 @@ export function ReportPreview({
     const answered = yes + no + na;
     const complianceRate =
       applicable > 0 ? Math.round((yes / applicable) * 100) : null;
+    const tenPointScore =
+      complianceRate !== null ? Math.round(complianceRate / 10) : null;
     return {
       yes,
       no,
@@ -154,6 +158,7 @@ export function ReportPreview({
       unanswered,
       answered,
       complianceRate,
+      tenPointScore,
       categoryRows,
       deviations,
     };
@@ -307,7 +312,7 @@ export function ReportPreview({
                 <span>
                   Score:{' '}
                   <strong className="font-semibold text-slate-900">
-                    {stats.complianceRate}%
+                    {stats.complianceRate}% ({stats.tenPointScore} / 10 pts)
                   </strong>
                 </span>
               </>
@@ -794,11 +799,11 @@ export function ReportPreview({
             <tbody className="tabular-nums">
               <tr>
                 <td className="px-2 py-1.5 font-bold bg-[#EFEFEF]">
-                  Compliance Rate
+                  Compliance Rate (10pt)
                 </td>
                 <td className="px-2 py-1.5 text-center font-bold">
                   {stats.complianceRate !== null
-                    ? `${stats.complianceRate}%`
+                    ? `${stats.complianceRate}% (${stats.tenPointScore} / 10 pts)`
                     : '—'}
                 </td>
                 <td className="px-2 py-1.5 font-bold bg-[#EFEFEF]">
@@ -886,7 +891,7 @@ export function ReportPreview({
                   <td className="px-1 py-1 text-center">{row.pending}</td>
                   <td className="px-1 py-1 text-center">{row.photos}</td>
                   <td className="px-1 py-1 text-center font-bold">
-                    {row.score !== null ? `${row.score}%` : '—'}
+                    {row.score !== null ? `${row.score}% (${row.tenPointScore}/10)` : '—'}
                   </td>
                 </tr>
               ))}
@@ -914,7 +919,7 @@ export function ReportPreview({
                 </td>
                 <td className="px-1 py-1.5 text-center">
                   {stats.complianceRate !== null
-                    ? `${stats.complianceRate}%`
+                    ? `${stats.complianceRate}% (${stats.tenPointScore}/10)`
                     : '—'}
                 </td>
               </tr>
