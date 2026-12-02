@@ -3,6 +3,7 @@ import express from 'express';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -289,7 +290,7 @@ function sanitizePlainObject(
   return out;
 }
 
-const DATA_DIR = path.resolve(__dirname, '.data');
+const DATA_DIR = path.join(os.tmpdir(), 'iqaf005-cloud-data');
 const CLOUD_DB_FILE = path.join(DATA_DIR, 'cloud-db.json');
 
 function loadCloudStore(): ServerCloudStore {

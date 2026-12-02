@@ -1,4 +1,3 @@
-import emailjs from '@emailjs/browser';
 import {
   ALL_CHECKLIST_ITEMS,
   CHECKLIST_SECTIONS,
@@ -650,18 +649,33 @@ export async function sendInspectionEmailViaEmailJs({
     }
   }
 
-  // 2. Try @emailjs/browser SDK if build-time VITE_EMAILJS_* variables are present
+  // 2. Try EmailJS REST API directly if build-time VITE_EMAILJS_* variables are present
   const clientEnv = getClientEmailJsEnv();
   if (clientEnv.configured) {
-    const result = await emailjs.send(
-      clientEnv.serviceId,
-      clientEnv.templateId,
-      templateParams,
+    const emailJsResponse = await fetch(
+      'https://api.emailjs.com/api/v1.0/email/send',
       {
-        publicKey: clientEnv.publicKey,
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          service_id: clientEnv.serviceId,
+          template_id: clientEnv.templateId,
+          user_id: clientEnv.publicKey,
+          template_params: templateParams,
+        }),
       }
     );
-    return { id: `emailjs-${result.status}-${Date.now()}` };
+    if (!emailJsResponse.ok) {
+      const errText = await emailJsResponse.text().catch(() => '');
+      throw new Error(
+        `EmailJS delivery failed (HTTP ${emailJsResponse.status})${
+          errText ? `: ${errText.slice(0, 180)}` : ''
+        }`
+      );
+    }
+    return { id: `emailjs-${emailJsResponse.status}-${Date.now()}` };
   }
 
   throw new Error(
