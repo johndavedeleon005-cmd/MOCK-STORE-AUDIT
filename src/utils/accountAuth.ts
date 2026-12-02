@@ -170,7 +170,7 @@ const STATIC_ACCOUNT_VERIFIERS: Record<
   QA: {
     salt: 'iqaf005-account-salt-qa-v1',
     pinDigestHex:
-      '29c614c61a920960c96e134cdddc60e04cc95abd01503a4dfb21d57336460831',
+      '1b6deb3b754226a3cf54bbdaa3cfd089352b213c3778bee87afcde7207b9cc34',
     uid: 'account-qa',
   },
 };
