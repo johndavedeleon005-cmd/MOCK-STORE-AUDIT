@@ -1,4 +1,4 @@
-const CACHE_NAME = 'iqaf005-app-shell-v4';
+const CACHE_NAME = 'iqaf005-app-shell-v6';
 
 const getShellRootUrl = () => new URL('./', self.registration.scope).href;
 const getFaviconUrl = () => new URL('./favicon.ico', self.registration.scope).href;
@@ -146,7 +146,7 @@ self.addEventListener('fetch', (event) => {
         const cache = await caches.open(CACHE_NAME);
         const rootUrl = getShellRootUrl();
         try {
-          const networkResponse = await fetch(request);
+          const networkResponse = await fetch(request, { cache: 'no-cache' });
           if (networkResponse.ok) {
             await cache.put(rootUrl, networkResponse.clone());
             lastNavigationSource = 'network';

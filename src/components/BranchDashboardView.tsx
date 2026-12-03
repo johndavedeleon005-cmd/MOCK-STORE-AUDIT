@@ -21,19 +21,6 @@ import {
   UserMinus,
 } from 'lucide-react';
 import {
-  Area,
-  AreaChart,
-  CartesianGrid,
-  Cell,
-  Pie,
-  PieChart,
-  ReferenceLine,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
-import {
   ALL_CHECKLIST_ITEMS,
   ALL_PRESET_BRANCHES,
   FACILITY_BRANCHES,
@@ -229,6 +216,8 @@ export function BranchDashboardView({
   const [selectedTrendBranch, setSelectedTrendBranch] = useState<string>('');
   const [trendChartView, setTrendChartView] = useState<'combined' | 'ratio'>('combined');
   const [selectedPieAuditId, setSelectedPieAuditId] = useState<string>('ALL_10');
+  const [hoveredPieSliceName, setHoveredPieSliceName] = useState<string | null>(null);
+  const [hoveredTrendPointId, setHoveredTrendPointId] = useState<string | null>(null);
 
   // Deduplicate all available reports across cloud, shared, local snapshots, and active working draft
   const allReports = useMemo<NormalizedBranchReport[]>(() => {
@@ -1371,86 +1360,145 @@ export function BranchDashboardView({
                   </select>
                 </div>
 
-                {/* PieChart Canvas */}
-                <div className="h-56 w-full relative">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <PieChart>
-                      <Pie
-                        data={activePieMetrics.slices}
-                        dataKey="value"
-                        nameKey="name"
-                        cx="50%"
-                        cy="50%"
-                        outerRadius={84}
-                        stroke="#ffffff"
-                        strokeWidth={2}
-                        isAnimationActive={false}
-                        labelLine={false}
-                        label={({
-                          cx,
-                          cy,
-                          midAngle,
-                          innerRadius,
-                          outerRadius,
-                          index,
-                        }) => {
-                          const slice = activePieMetrics.slices[index];
-                          if (!slice || slice.value === 0 || activePieMetrics.applicable === 0) {
-                            return null;
-                          }
-                          const RADIAN = Math.PI / 180;
-                          const radius =
-                            Number(innerRadius) +
-                            (Number(outerRadius) - Number(innerRadius)) * 0.55;
-                          const x =
-                            Number(cx) +
-                            radius * Math.cos(-Number(midAngle) * RADIAN);
-                          const y =
-                            Number(cy) +
-                            radius * Math.sin(-Number(midAngle) * RADIAN);
-                          return (
-                            <text
-                              x={x}
-                              y={y}
-                              fill="#ffffff"
-                              textAnchor="middle"
-                              dominantBaseline="central"
-                              className="text-[11px] font-bold font-mono"
-                            >
-                              {slice.shortName} {slice.percentage}%
-                            </text>
-                          );
-                        }}
-                      >
-                        {activePieMetrics.slices.map((entry) => (
-                          <Cell key={entry.name} fill={entry.color} />
-                        ))}
-                      </Pie>
-                      <Tooltip
-                        content={({ active, payload }) => {
-                          if (!active || !payload || payload.length === 0) {
-                            return null;
-                          }
-                          const item = payload[0].payload as (typeof activePieMetrics.slices)[number];
-                          return (
-                            <div className="bg-slate-950 text-white px-3 py-2 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1">
-                              <div className="font-semibold text-white">
-                                {item.name}
-                              </div>
-                              <div className="font-mono text-slate-200 tabular-nums">
-                                {item.value} items ({item.percentage}%)
-                              </div>
-                              <div className="text-[11px] text-slate-400 border-t border-slate-800 pt-1 font-mono tabular-nums">
-                                Ratio: {activePieMetrics.yes} Yes /{' '}
-                                {activePieMetrics.no} No (
-                                {activePieMetrics.ratioText})
-                              </div>
+                {/* PieChart Canvas (Self-Contained SVG Pie Chart) */}
+                <div className="h-56 w-full relative flex items-center justify-center">
+                  {(() => {
+                    const cx = 110;
+                    const cy = 110;
+                    const r = 84;
+                    const total = activePieMetrics.slices.reduce(
+                      (sum, s) => sum + s.value,
+                      0
+                    );
+                    let currentAngle = -Math.PI / 2;
+
+                    const computedSlices = activePieMetrics.slices.map((slice) => {
+                      const fraction = total > 0 ? slice.value / total : 0;
+                      const sliceAngle = fraction * Math.PI * 2;
+                      const startAngle = currentAngle;
+                      const endAngle = currentAngle + sliceAngle;
+                      const midAngle = startAngle + sliceAngle / 2;
+                      currentAngle = endAngle;
+
+                      const x1 = cx + r * Math.cos(startAngle);
+                      const y1 = cy + r * Math.sin(startAngle);
+                      const x2 = cx + r * Math.cos(endAngle);
+                      const y2 = cy + r * Math.sin(endAngle);
+                      const largeArcFlag = sliceAngle > Math.PI ? 1 : 0;
+
+                      const labelRadius = fraction >= 0.999 ? 0 : r * 0.56;
+                      const labelX = cx + labelRadius * Math.cos(midAngle);
+                      const labelY = cy + labelRadius * Math.sin(midAngle);
+
+                      const pathD =
+                        fraction <= 0
+                          ? ''
+                          : fraction >= 0.9999
+                            ? ''
+                            : `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(
+                                2
+                              )} A ${r} ${r} 0 ${largeArcFlag} 1 ${x2.toFixed(
+                                2
+                              )} ${y2.toFixed(2)} Z`;
+
+                      return {
+                        ...slice,
+                        fraction,
+                        pathD,
+                        labelX,
+                        labelY,
+                      };
+                    });
+
+                    const hoveredSlice =
+                      computedSlices.find(
+                        (s) => s.name === hoveredPieSliceName
+                      ) ?? null;
+
+                    return (
+                      <>
+                        <svg
+                          viewBox="0 0 220 220"
+                          className="w-52 h-52 select-none overflow-visible"
+                          role="img"
+                          aria-label={`Yes/No compliance pie chart: ${activePieMetrics.yes} Yes (${activePieMetrics.yesPct}%), ${activePieMetrics.no} No (${activePieMetrics.noPct}%)`}
+                        >
+                          {computedSlices.map((slice) => {
+                            if (slice.fraction <= 0) return null;
+                            const isHovered =
+                              hoveredPieSliceName === slice.name;
+                            return (
+                              <g
+                                key={slice.name}
+                                onMouseEnter={() =>
+                                  setHoveredPieSliceName(slice.name)
+                                }
+                                onMouseLeave={() =>
+                                  setHoveredPieSliceName(null)
+                                }
+                                className="cursor-pointer transition-opacity"
+                                style={{
+                                  opacity:
+                                    hoveredPieSliceName && !isHovered
+                                      ? 0.82
+                                      : 1,
+                                }}
+                              >
+                                {slice.fraction >= 0.9999 ? (
+                                  <circle
+                                    cx={cx}
+                                    cy={cy}
+                                    r={r}
+                                    fill={slice.color}
+                                    stroke="#ffffff"
+                                    strokeWidth={2}
+                                  />
+                                ) : (
+                                  <path
+                                    d={slice.pathD}
+                                    fill={slice.color}
+                                    stroke="#ffffff"
+                                    strokeWidth={2}
+                                    strokeLinejoin="round"
+                                  />
+                                )}
+                                {activePieMetrics.applicable > 0 &&
+                                  slice.percentage >= 7 && (
+                                    <text
+                                      x={slice.labelX}
+                                      y={slice.labelY}
+                                      fill="#ffffff"
+                                      textAnchor="middle"
+                                      dominantBaseline="central"
+                                      className="text-[11px] font-bold font-mono pointer-events-none"
+                                    >
+                                      {slice.shortName} {slice.percentage}%
+                                    </text>
+                                  )}
+                              </g>
+                            );
+                          })}
+                        </svg>
+
+                        {hoveredSlice && activePieMetrics.applicable > 0 && (
+                          <div className="pointer-events-none absolute top-2 right-2 bg-slate-950 text-white px-3 py-2 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1 z-10">
+                            <div className="font-semibold text-white">
+                              {hoveredSlice.name}
                             </div>
-                          );
-                        }}
-                      />
-                    </PieChart>
-                  </ResponsiveContainer>
+                            <div className="font-mono text-slate-200 tabular-nums">
+                              {hoveredSlice.value} items (
+                              {hoveredSlice.percentage}%)
+                            </div>
+                            <div className="text-[11px] text-slate-400 border-t border-slate-800 pt-1 font-mono tabular-nums">
+                              Ratio: {activePieMetrics.yes} Yes /{' '}
+                              {activePieMetrics.no} No (
+                              {activePieMetrics.ratioText})
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </div>
 
                 {/* Pie Chart Legend & Summary Metrics */}
@@ -1503,123 +1551,251 @@ export function BranchDashboardView({
                     </div>
                   </div>
 
-                  <div className="h-64 w-full">
-                    <ResponsiveContainer width="100%" height="100%">
-                      <AreaChart
-                        data={lastTenTrendPoints}
-                        margin={{ top: 10, right: 16, left: -8, bottom: 4 }}
-                      >
-                        <defs>
-                          <linearGradient
-                            id="complianceRateFill"
-                            x1="0"
-                            y1="0"
-                            x2="0"
-                            y2="1"
+                  <div className="h-64 w-full relative">
+                    {(() => {
+                      const svgW = 640;
+                      const svgH = 240;
+                      const padL = 44;
+                      const padR = 20;
+                      const padT = 16;
+                      const padB = 34;
+                      const plotW = svgW - padL - padR;
+                      const plotH = svgH - padT - padB;
+                      const count = lastTenTrendPoints.length;
+
+                      const getX = (idx: number) =>
+                        count <= 1
+                          ? padL + plotW / 2
+                          : padL + (idx / (count - 1)) * plotW;
+                      const getY = (pct: number) =>
+                        padT +
+                        plotH -
+                        (Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+                      const coords = lastTenTrendPoints.map((pt, idx) => ({
+                        pt,
+                        x: getX(idx),
+                        y: getY(pt.complianceRate),
+                      }));
+
+                      const linePath =
+                        coords.length === 1
+                          ? `M ${padL} ${coords[0].y.toFixed(2)} L ${
+                              padL + plotW
+                            } ${coords[0].y.toFixed(2)}`
+                          : coords
+                              .map(
+                                (c, i) =>
+                                  `${i === 0 ? 'M' : 'L'} ${c.x.toFixed(
+                                    2
+                                  )} ${c.y.toFixed(2)}`
+                              )
+                              .join(' ');
+
+                      const areaPath =
+                        coords.length === 1
+                          ? `M ${padL} ${coords[0].y.toFixed(2)} L ${
+                              padL + plotW
+                            } ${coords[0].y.toFixed(2)} L ${padL + plotW} ${
+                              padT + plotH
+                            } L ${padL} ${padT + plotH} Z`
+                          : `${linePath} L ${coords[
+                              coords.length - 1
+                            ].x.toFixed(2)} ${padT + plotH} L ${coords[0].x.toFixed(
+                              2
+                            )} ${padT + plotH} Z`;
+
+                      const benchmarkY = getY(85);
+                      const hoveredCoord =
+                        coords.find((c) => c.pt.id === hoveredTrendPointId) ??
+                        null;
+
+                      return (
+                        <>
+                          <svg
+                            viewBox={`0 0 ${svgW} ${svgH}`}
+                            className="w-full h-full select-none overflow-visible"
+                            role="img"
+                            aria-label="Store compliance rate trend chart across last 10 inspections"
                           >
-                            <stop
-                              offset="5%"
-                              stopColor="#b91c1c"
-                              stopOpacity={0.18}
+                            <defs>
+                              <linearGradient
+                                id="complianceRateFillSvg"
+                                x1="0"
+                                y1="0"
+                                x2="0"
+                                y2="1"
+                              >
+                                <stop
+                                  offset="5%"
+                                  stopColor="#b91c1c"
+                                  stopOpacity={0.18}
+                                />
+                                <stop
+                                  offset="95%"
+                                  stopColor="#b91c1c"
+                                  stopOpacity={0.01}
+                                />
+                              </linearGradient>
+                            </defs>
+
+                            {/* Horizontal Y-Axis Gridlines & Labels */}
+                            {[0, 25, 50, 75, 100].map((tick) => {
+                              const y = getY(tick);
+                              return (
+                                <g key={tick}>
+                                  <line
+                                    x1={padL}
+                                    y1={y}
+                                    x2={padL + plotW}
+                                    y2={y}
+                                    stroke="#e2e8f0"
+                                    strokeDasharray="3 3"
+                                  />
+                                  <text
+                                    x={padL - 8}
+                                    y={y}
+                                    textAnchor="end"
+                                    dominantBaseline="central"
+                                    fill="#475569"
+                                    className="text-[11px] font-mono"
+                                  >
+                                    {tick}%
+                                  </text>
+                                </g>
+                              );
+                            })}
+
+                            {/* 85% Target Benchmark Dashed Line */}
+                            <line
+                              x1={padL}
+                              y1={benchmarkY}
+                              x2={padL + plotW}
+                              y2={benchmarkY}
+                              stroke="#059669"
+                              strokeDasharray="4 4"
+                              strokeWidth={1.5}
                             />
-                            <stop
-                              offset="95%"
-                              stopColor="#b91c1c"
-                              stopOpacity={0.01}
+
+                            {/* Area Fill & Line */}
+                            <path
+                              d={areaPath}
+                              fill="url(#complianceRateFillSvg)"
                             />
-                          </linearGradient>
-                        </defs>
-                        <CartesianGrid
-                          strokeDasharray="3 3"
-                          vertical={false}
-                          stroke="#e2e8f0"
-                        />
-                        <XAxis
-                          dataKey="axisLabel"
-                          tick={{ fontSize: 11, fill: '#475569' }}
-                          tickLine={false}
-                          axisLine={{ stroke: '#cbd5e1' }}
-                        />
-                        <YAxis
-                          domain={[0, 100]}
-                          tickFormatter={(v) => `${v}%`}
-                          tick={{ fontSize: 11, fill: '#475569' }}
-                          tickLine={false}
-                          axisLine={false}
-                          width={44}
-                        />
-                        <Tooltip
-                          content={({ active, payload }) => {
-                            if (!active || !payload || payload.length === 0) {
-                              return null;
-                            }
-                            const pt = payload[0].payload as (typeof lastTenTrendPoints)[number];
-                            const st = getComplianceStatus(pt.complianceRate);
-                            return (
-                              <div className="bg-slate-950 text-white px-3.5 py-2.5 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1.5 min-w-[230px]">
-                                <div className="flex items-center justify-between gap-3 border-b border-slate-800 pb-1.5">
-                                  <span className="font-mono font-bold text-white">
-                                    {pt.reportNo}
-                                  </span>
-                                  <span className="text-slate-400 tabular-nums">
-                                    {pt.dateDisplay}
-                                  </span>
-                                </div>
-                                <div className="flex items-baseline justify-between gap-3">
-                                  <span className="text-slate-300">
-                                    Compliance Rate:
-                                  </span>
-                                  <span className="font-mono font-bold text-sm text-white tabular-nums">
-                                    {pt.complianceRate}% ({pt.tenPtScore}/10 pts ·{' '}
-                                    {st.label})
-                                  </span>
-                                </div>
-                                <div className="flex items-baseline justify-between gap-3">
-                                  <span className="text-slate-300">
-                                    Yes / No Ratio:
-                                  </span>
-                                  <span className="font-mono font-semibold text-emerald-400 tabular-nums">
-                                    {pt.yesNoRatioText}
-                                  </span>
-                                </div>
-                                <div className="flex items-baseline justify-between gap-3 text-[11px] text-slate-400 pt-0.5">
-                                  <span>Inspector:</span>
-                                  <span className="truncate max-w-[150px] text-slate-200">
-                                    {pt.inspectedBy}
-                                  </span>
-                                </div>
+                            <path
+                              d={linePath}
+                              fill="none"
+                              stroke="#b91c1c"
+                              strokeWidth={2.5}
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                            />
+
+                            {/* X-Axis Baseline */}
+                            <line
+                              x1={padL}
+                              y1={padT + plotH}
+                              x2={padL + plotW}
+                              y2={padT + plotH}
+                              stroke="#cbd5e1"
+                            />
+
+                            {/* Data Points & X-Axis Labels */}
+                            {coords.map(({ pt, x, y }) => {
+                              const isHovered = hoveredTrendPointId === pt.id;
+                              const isPieSelected = selectedPieAuditId === pt.id;
+                              return (
+                                <g
+                                  key={pt.id}
+                                  onMouseEnter={() =>
+                                    setHoveredTrendPointId(pt.id)
+                                  }
+                                  onMouseLeave={() =>
+                                    setHoveredTrendPointId(null)
+                                  }
+                                  onClick={() =>
+                                    setSelectedPieAuditId(
+                                      isPieSelected ? 'ALL_10' : pt.id
+                                    )
+                                  }
+                                  className="cursor-pointer"
+                                >
+                                  <circle
+                                    cx={x}
+                                    cy={y}
+                                    r={14}
+                                    fill="transparent"
+                                  />
+                                  <circle
+                                    cx={x}
+                                    cy={y}
+                                    r={isHovered || isPieSelected ? 6 : 4.5}
+                                    fill={
+                                      isHovered || isPieSelected
+                                        ? '#991b1b'
+                                        : '#b91c1c'
+                                    }
+                                    stroke="#ffffff"
+                                    strokeWidth={2}
+                                  />
+                                  <text
+                                    x={x}
+                                    y={padT + plotH + 16}
+                                    textAnchor="middle"
+                                    fill="#475569"
+                                    className="text-[10.5px] font-mono"
+                                  >
+                                    {pt.axisLabel}
+                                  </text>
+                                </g>
+                              );
+                            })}
+                          </svg>
+
+                          {hoveredCoord && (
+                            <div className="pointer-events-none absolute top-2 right-2 bg-slate-950 text-white px-3.5 py-2.5 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1.5 min-w-[230px] z-10">
+                              <div className="flex items-center justify-between gap-3 border-b border-slate-800 pb-1.5">
+                                <span className="font-mono font-bold text-white">
+                                  {hoveredCoord.pt.reportNo}
+                                </span>
+                                <span className="text-slate-400 tabular-nums">
+                                  {hoveredCoord.pt.dateDisplay}
+                                </span>
                               </div>
-                            );
-                          }}
-                        />
-                        <ReferenceLine
-                          y={85}
-                          stroke="#059669"
-                          strokeDasharray="4 4"
-                          strokeWidth={1.5}
-                        />
-                        <Area
-                          type="monotone"
-                          dataKey="complianceRate"
-                          name="Compliance Rate (%)"
-                          stroke="#b91c1c"
-                          strokeWidth={2.5}
-                          fill="url(#complianceRateFill)"
-                          dot={{
-                            r: 4,
-                            fill: '#b91c1c',
-                            stroke: '#ffffff',
-                            strokeWidth: 1.5,
-                          }}
-                          activeDot={{
-                            r: 6,
-                            fill: '#991b1b',
-                            stroke: '#ffffff',
-                            strokeWidth: 2,
-                          }}
-                        />
-                      </AreaChart>
-                    </ResponsiveContainer>
+                              <div className="flex items-baseline justify-between gap-3">
+                                <span className="text-slate-300">
+                                  Compliance Rate:
+                                </span>
+                                <span className="font-mono font-bold text-sm text-white tabular-nums">
+                                  {hoveredCoord.pt.complianceRate}% (
+                                  {hoveredCoord.pt.tenPtScore}/10 pts ·{' '}
+                                  {
+                                    getComplianceStatus(
+                                      hoveredCoord.pt.complianceRate
+                                    ).label
+                                  }
+                                  )
+                                </span>
+                              </div>
+                              <div className="flex items-baseline justify-between gap-3">
+                                <span className="text-slate-300">
+                                  Yes / No Ratio:
+                                </span>
+                                <span className="font-mono font-semibold text-emerald-400 tabular-nums">
+                                  {hoveredCoord.pt.yesNoRatioText}
+                                </span>
+                              </div>
+                              <div className="flex items-baseline justify-between gap-3 text-[11px] text-slate-400 pt-0.5">
+                                <span>Inspector:</span>
+                                <span className="truncate max-w-[150px] text-slate-200">
+                                  {hoveredCoord.pt.inspectedBy}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
               ) : (

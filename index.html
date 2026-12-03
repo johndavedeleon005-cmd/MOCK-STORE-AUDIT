@@ -25,6 +25,51 @@
   </head>
   <body class="bg-slate-50 text-slate-900 antialiased selection:bg-red-100 selection:text-red-900">
     <div id="root"></div>
+    <script>
+      window.addEventListener(
+        'error',
+        function (e) {
+          var target = e && e.target;
+          if (
+            target &&
+            (target.tagName === 'SCRIPT' || target.tagName === 'LINK') &&
+            !sessionStorage.getItem('iqaf_asset_reload_once')
+          ) {
+            sessionStorage.setItem('iqaf_asset_reload_once', '1');
+            var recover = function () {
+              var url = new URL(window.location.href);
+              url.searchParams.set('_v', String(Date.now()));
+              window.location.replace(url.toString());
+            };
+            if ('serviceWorker' in navigator && 'caches' in window) {
+              Promise.all([
+                navigator.serviceWorker
+                  .getRegistrations()
+                  .then(function (regs) {
+                    return Promise.all(
+                      regs.map(function (r) {
+                        return r.unregister();
+                      })
+                    );
+                  }),
+                caches.keys().then(function (keys) {
+                  return Promise.all(
+                    keys.map(function (k) {
+                      return caches.delete(k);
+                    })
+                  );
+                }),
+              ])
+                .then(recover)
+                .catch(recover);
+            } else {
+              recover();
+            }
+          }
+        },
+        true
+      );
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
