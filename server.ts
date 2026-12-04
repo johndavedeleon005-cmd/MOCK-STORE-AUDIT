@@ -8,6 +8,22 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { createServer as createViteServer } from 'vite';
+import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
+import { getOrCreateUser } from './src/db/users.ts';
+import {
+  sqlDeleteInspectionPhoto,
+  sqlDeleteInspectionReport,
+  sqlDeleteShareLink,
+  sqlGetAllInspectionReports,
+  sqlGetHistoryEntriesByReportId,
+  sqlGetInspectionPhotosByReportId,
+  sqlGetInspectionReportById,
+  sqlGetShareLinkById,
+  sqlUpsertHistoryEntry,
+  sqlUpsertInspectionPhoto,
+  sqlUpsertInspectionReport,
+  sqlUpsertShareLink,
+} from './src/db/reports.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -840,6 +856,10 @@ function applyAuthoritativeReportUpsert(
 
   broadcastCloudEvent({ type: 'report', reportId, updatedAt: nowIso });
 
+  void sqlUpsertInspectionReport(reportId, merged).catch((err) => {
+    console.error('Failed to persist report to Cloud SQL:', err);
+  });
+
   return {
     merged,
     updatedAt: nowIso,
@@ -1234,7 +1254,31 @@ async function startServer() {
     });
   });
 
-  app.get('/api/cloud/reports', (_req, res) => {
+  app.get('/api/users/me', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      const uid = req.user?.uid || '';
+      const email = req.user?.email || `${uid}@authenticated.user`;
+      const userRecord = await getOrCreateUser(uid, email, req.user?.name || '');
+      res.json({ ok: true, user: userRecord });
+    } catch (error: unknown) {
+      const message =
+        error instanceof Error ? error.message : 'Failed to load user profile';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/cloud/reports', async (_req, res) => {
+    try {
+      const sqlList = await sqlGetAllInspectionReports();
+      for (const item of sqlList) {
+        if (!Object.prototype.hasOwnProperty.call(cloudStore.reports, item.id)) {
+          cloudStore.reports[item.id] = item.data;
+        }
+      }
+    } catch (err) {
+      console.error('Cloud SQL fetch reports fallback:', err);
+    }
+
     const list = Object.entries(cloudStore.reports).map(([id, data]) => ({
       id,
       data,
@@ -1242,13 +1286,13 @@ async function startServer() {
     res.json({ reports: list });
   });
 
-  app.get('/api/cloud/reports/:reportId', (req, res) => {
+  app.get('/api/cloud/reports/:reportId', async (req, res) => {
     const { reportId } = req.params;
     if (!isValidEntityId(reportId)) {
       res.status(400).json({ error: 'Invalid report ID.' });
       return;
     }
-    const reportData = Object.prototype.hasOwnProperty.call(
+    let reportData = Object.prototype.hasOwnProperty.call(
       cloudStore.reports,
       reportId
     )
@@ -1256,16 +1300,45 @@ async function startServer() {
       : null;
 
     if (!reportData) {
+      try {
+        const fromSql = await sqlGetInspectionReportById(reportId);
+        if (fromSql) {
+          cloudStore.reports[reportId] = fromSql;
+          reportData = fromSql;
+        }
+      } catch (err) {
+        console.error('Cloud SQL single report lookup fallback:', err);
+      }
+    }
+
+    if (!reportData) {
       res.json({ exists: false, id: reportId, data: null, photos: [] });
       return;
     }
 
-    const reportPhotosMap = Object.prototype.hasOwnProperty.call(
+    let reportPhotosMap = Object.prototype.hasOwnProperty.call(
       cloudStore.photos,
       reportId
     )
       ? cloudStore.photos[reportId]
       : {};
+
+    if (Object.keys(reportPhotosMap).length === 0) {
+      try {
+        const sqlPhotos = await sqlGetInspectionPhotosByReportId(reportId);
+        if (sqlPhotos.length > 0) {
+          const map: Record<string, Record<string, unknown>> = {};
+          for (const p of sqlPhotos) {
+            map[p.id] = p.data;
+          }
+          cloudStore.photos[reportId] = map;
+          reportPhotosMap = map;
+        }
+      } catch (err) {
+        console.error('Cloud SQL photos lookup fallback:', err);
+      }
+    }
+
     const photos = Object.entries(reportPhotosMap).map(([id, data]) => ({
       id,
       data,
@@ -1316,13 +1389,20 @@ async function startServer() {
       typeof existing.activeShareLinkId === 'string' &&
       isValidEntityId(existing.activeShareLinkId)
     ) {
-      delete cloudStore.shareLinks[existing.activeShareLinkId];
+      const shareIdToRemove = existing.activeShareLinkId;
+      delete cloudStore.shareLinks[shareIdToRemove];
+      void sqlDeleteShareLink(shareIdToRemove).catch((err) => {
+        console.error('Failed to delete share link from Cloud SQL:', err);
+      });
     }
 
     // Note: cloudStore.vaultPhotos is intentionally preserved when a checklist report is deleted
     // so photos remain archived safely in the separate Photo Vault.
     delete cloudStore.reports[reportId];
     delete cloudStore.photos[reportId];
+    void sqlDeleteInspectionReport(reportId).catch((err) => {
+      console.error('Failed to delete report from Cloud SQL:', err);
+    });
     schedulePersistCloudStore();
     const nowIso = new Date().toISOString();
     broadcastWsAll({
@@ -1403,6 +1483,11 @@ async function startServer() {
           };
 
       addedPhotoIds.push(photoId);
+      void sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord).catch(
+        (err) => {
+          console.error('Failed to upsert photo to Cloud SQL:', err);
+        }
+      );
     }
 
     if (
@@ -1482,6 +1567,9 @@ async function startServer() {
     if (reportPhotos) {
       for (const pid of validIds) {
         delete reportPhotos[pid];
+        void sqlDeleteInspectionPhoto(reportId, pid).catch((err) => {
+          console.error('Failed to delete photo from Cloud SQL:', err);
+        });
       }
     }
 
@@ -1644,18 +1732,30 @@ async function startServer() {
   // ==========================================================================
   // Checklist Version History API
   // ==========================================================================
-  app.get('/api/cloud/reports/:reportId/history', (req, res) => {
+  app.get('/api/cloud/reports/:reportId/history', async (req, res) => {
     const { reportId } = req.params;
     if (!isValidEntityId(reportId)) {
       res.status(400).json({ error: 'Invalid report ID.' });
       return;
     }
-    const list = Object.prototype.hasOwnProperty.call(
+    let list = Object.prototype.hasOwnProperty.call(
       cloudStore.history,
       reportId
     )
       ? cloudStore.history[reportId]
       : [];
+
+    if (list.length === 0) {
+      try {
+        const sqlHist = await sqlGetHistoryEntriesByReportId(reportId);
+        if (sqlHist.length > 0) {
+          cloudStore.history[reportId] = sqlHist;
+          list = sqlHist;
+        }
+      } catch (err) {
+        console.error('Cloud SQL history fetch fallback:', err);
+      }
+    }
     res.json({ history: list });
   });
 
@@ -1687,6 +1787,11 @@ async function startServer() {
     const filtered = existingList.filter((item) => item.id !== entryId);
     const nextList = [sanitizedEntry, ...filtered].slice(0, 200);
     cloudStore.history[reportId] = nextList;
+    void sqlUpsertHistoryEntry(reportId, entryId, sanitizedEntry).catch(
+      (err) => {
+        console.error('Failed to persist history entry to Cloud SQL:', err);
+      }
+    );
     schedulePersistCloudStore();
     broadcastCloudEvent({
       type: 'history',
@@ -1696,18 +1801,30 @@ async function startServer() {
     res.json({ ok: true, id: entryId, count: nextList.length });
   });
 
-  app.get('/api/cloud/share-links/:shareId', (req, res) => {
+  app.get('/api/cloud/share-links/:shareId', async (req, res) => {
     const { shareId } = req.params;
     if (!isValidEntityId(shareId)) {
       res.status(400).json({ error: 'Invalid share ID.' });
       return;
     }
-    const data = Object.prototype.hasOwnProperty.call(
+    let data = Object.prototype.hasOwnProperty.call(
       cloudStore.shareLinks,
       shareId
     )
       ? cloudStore.shareLinks[shareId]
       : null;
+
+    if (!data) {
+      try {
+        const fromSql = await sqlGetShareLinkById(shareId);
+        if (fromSql) {
+          cloudStore.shareLinks[shareId] = fromSql;
+          data = fromSql;
+        }
+      } catch (err) {
+        console.error('Cloud SQL share-link lookup fallback:', err);
+      }
+    }
     res.json({ exists: Boolean(data), id: shareId, data });
   });
 
@@ -1726,9 +1843,24 @@ async function startServer() {
     )
       ? cloudStore.shareLinks[shareId]
       : null;
-    cloudStore.shareLinks[shareId] = existing
+    const nextShareDoc: Record<string, unknown> = existing
       ? { ...existing, ...incoming, updatedAt: nowIso }
       : { ...incoming, createdAt: nowIso, updatedAt: nowIso };
+    cloudStore.shareLinks[shareId] = nextShareDoc;
+    const targetReportId =
+      typeof nextShareDoc.reportId === 'string' ? nextShareDoc.reportId : '';
+    const shareRole =
+      typeof nextShareDoc.role === 'string' ? nextShareDoc.role : 'viewer';
+    if (targetReportId) {
+      void sqlUpsertShareLink(
+        shareId,
+        targetReportId,
+        shareRole,
+        nextShareDoc
+      ).catch((err) => {
+        console.error('Failed to persist share link to Cloud SQL:', err);
+      });
+    }
     schedulePersistCloudStore();
     res.json({ ok: true, id: shareId, data: cloudStore.shareLinks[shareId] });
   });

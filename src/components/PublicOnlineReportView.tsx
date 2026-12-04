@@ -15,8 +15,6 @@ import {
   Printer,
   QrCode,
   ShieldAlert,
-  TrendingDown,
-  TrendingUp,
 } from 'lucide-react';
 import {
   ALL_CHECKLIST_ITEMS,
@@ -33,11 +31,8 @@ import {
   formatInspectionTimeRange,
   formatReportNo,
   normalizeBranchName,
-  resolveReportSequenceMap,
-  type ReportSequenceRecord,
 } from '../data/checklistData';
 import type { InspectionReport, PhotoProof } from '../types/inspection';
-import type { CloudReportSummary } from '../utils/cloudReports';
 import { formatTakenTimestamp } from '../utils/imageUtils';
 import { collectIndexedPhotos } from '../utils/pdfExporter';
 import { buildPublicReportUrl } from '../utils/qrCodeGenerator';
@@ -46,7 +41,6 @@ import { QrCodeSvg } from './QrCodeSvg';
 
 interface PublicOnlineReportViewProps {
   report: InspectionReport;
-  branchHistoryReports: CloudReportSummary[];
   isExportingPdf: boolean;
   onExportPdf: () => Promise<void>;
   onOpenQrModal: () => void;
@@ -60,7 +54,6 @@ interface PublicOnlineReportViewProps {
 
 export function PublicOnlineReportView({
   report,
-  branchHistoryReports,
   isExportingPdf,
   onExportPdf,
   onOpenQrModal,
@@ -71,10 +64,9 @@ export function PublicOnlineReportView({
     'all'
   );
   const [hoveredPieSlice, setHoveredPieSlice] = useState<string | null>(null);
-  const [hoveredTrendPointId, setHoveredTrendPointId] = useState<string | null>(
+  const [hoveredSectionCode, setHoveredSectionCode] = useState<string | null>(
     null
   );
-  const [pieScope, setPieScope] = useState<'current' | 'branch_10'>('current');
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [showConfidentialityNotice, setShowConfidentialityNotice] =
     useState(true);
@@ -192,7 +184,6 @@ export function PublicOnlineReportView({
     };
   }, [report]);
 
-  // Build last 10 inspections trend for this store branch (always including the current report)
   const branchName = useMemo(
     () =>
       normalizeBranchName(report.meta.storeLocation) ||
@@ -201,183 +192,11 @@ export function PublicOnlineReportView({
     [report.meta.storeLocation]
   );
 
-  const lastTenTrendPoints = useMemo(() => {
-    const targetBranchKey = normalizeBranchName(report.meta.storeLocation);
-    const byId = new Map<
-      string,
-      {
-        id: string;
-        storeLocation: string;
-        dateOfInspection: string;
-        reportSequence?: number;
-        inspectedBy: string;
-        yes: number;
-        no: number;
-        na: number;
-        answered: number;
-        updatedAtIso: string;
-        createdAtIso: string;
-      }
-    >();
-
-    for (const r of branchHistoryReports) {
-      const rKey = normalizeBranchName(r.storeLocation);
-      if (targetBranchKey && rKey !== targetBranchKey) continue;
-      byId.set(r.id, {
-        id: r.id,
-        storeLocation: r.storeLocation || branchName,
-        dateOfInspection: r.dateOfInspection,
-        reportSequence: r.reportSequence,
-        inspectedBy: r.inspectedBy,
-        yes: r.stats.yes,
-        no: r.stats.no,
-        na: r.stats.na,
-        answered: r.stats.answered,
-        updatedAtIso: r.updatedAtIso,
-        createdAtIso: r.createdAtIso,
-      });
-    }
-
-    // Ensure current report is always present with its latest stats
-    byId.set(report.id, {
-      id: report.id,
-      storeLocation: report.meta.storeLocation || branchName,
-      dateOfInspection: report.meta.dateOfInspection,
-      reportSequence: report.meta.reportSequence,
-      inspectedBy: report.meta.inspectedBy,
-      yes: stats.yes,
-      no: stats.no,
-      na: stats.na,
-      answered: stats.answered,
-      updatedAtIso: report.updatedAt || new Date().toISOString(),
-      createdAtIso: report.updatedAt || new Date().toISOString(),
-    });
-
-    const allBranchList = Array.from(byId.values());
-    const seqRecords: ReportSequenceRecord[] = allBranchList.map((r) => ({
-      id: r.id,
-      storeLocation: r.storeLocation,
-      dateOfInspection: r.dateOfInspection,
-      reportSequence: r.reportSequence,
-      createdAt: r.createdAtIso,
-      updatedAt: r.updatedAtIso,
-    }));
-    const seqMap = resolveReportSequenceMap(seqRecords);
-
-    const sortedNewestFirst = allBranchList
-      .filter((r) => r.yes + r.no > 0 || r.answered > 0 || r.id === report.id)
-      .sort((a, b) => {
-        const dCmp = (b.dateOfInspection || '').localeCompare(
-          a.dateOfInspection || ''
-        );
-        if (dCmp !== 0) return dCmp;
-        const sCmp =
-          (b.reportSequence ?? seqMap.get(b.id) ?? 0) -
-          (a.reportSequence ?? seqMap.get(a.id) ?? 0);
-        if (sCmp !== 0) return sCmp;
-        return (b.updatedAtIso || '').localeCompare(a.updatedAtIso || '');
-      });
-
-    const recentTen = sortedNewestFirst.slice(0, 10).reverse();
-
-    return recentTen.map((rep, idx) => {
-      const seq = rep.reportSequence ?? seqMap.get(rep.id);
-      const repNo = formatReportNo(
-        rep.storeLocation,
-        rep.dateOfInspection,
-        seq
-      );
-      const applicable = rep.yes + rep.no;
-      const complianceRate =
-        applicable > 0 ? Math.round((rep.yes / applicable) * 100) : 0;
-      const tenPtScore = Number((complianceRate / 10).toFixed(1));
-      const ratioDecimal =
-        rep.no > 0
-          ? `${(rep.yes / rep.no).toFixed(1)} : 1`
-          : rep.yes > 0
-            ? `${rep.yes} : 0`
-            : '0 : 0';
-      const shortDate = rep.dateOfInspection
-        ? formatDisplayDate(rep.dateOfInspection).replace(/,\s*\d{4}$/, '')
-        : `Audit #${idx + 1}`;
-      const seqTag = seq ? `#${String(seq).padStart(3, '0')}` : `#${idx + 1}`;
-
-      return {
-        index: idx + 1,
-        id: rep.id,
-        isCurrentReport: rep.id === report.id,
-        axisLabel: `${seqTag} · ${shortDate}`,
-        reportNo: repNo,
-        dateDisplay: formatDisplayDate(rep.dateOfInspection) || 'Undated',
-        inspectedBy: rep.inspectedBy || 'Inspector',
-        yes: rep.yes,
-        no: rep.no,
-        na: rep.na,
-        answered: rep.answered,
-        applicable,
-        complianceRate,
-        tenPtScore,
-        yesNoRatioText: `${rep.yes} Yes / ${rep.no} No (${ratioDecimal})`,
-      };
-    });
-  }, [
-    branchHistoryReports,
-    branchName,
-    report.id,
-    report.meta.dateOfInspection,
-    report.meta.inspectedBy,
-    report.meta.reportSequence,
-    report.meta.storeLocation,
-    report.updatedAt,
-    stats.answered,
-    stats.na,
-    stats.no,
-    stats.yes,
-  ]);
-
-  const trendSummary = useMemo(() => {
-    const count = lastTenTrendPoints.length;
-    if (count === 0) {
-      return {
-        count: 0,
-        avgRate: stats.complianceRate,
-        avgTenPt: stats.tenPointScore,
-        totalYes: stats.yes,
-        totalNo: stats.no,
-        totalNa: stats.na,
-        trajectoryDelta: null as number | null,
-      };
-    }
-    const totalYes = lastTenTrendPoints.reduce((s, p) => s + p.yes, 0);
-    const totalNo = lastTenTrendPoints.reduce((s, p) => s + p.no, 0);
-    const totalNa = lastTenTrendPoints.reduce((s, p) => s + p.na, 0);
-    const avgRate = Math.round(
-      lastTenTrendPoints.reduce((s, p) => s + p.complianceRate, 0) / count
-    );
-    const avgTenPt = Number((avgRate / 10).toFixed(1));
-    const trajectoryDelta =
-      count > 1
-        ? lastTenTrendPoints[count - 1].complianceRate -
-          lastTenTrendPoints[0].complianceRate
-        : null;
-    return {
-      count,
-      avgRate,
-      avgTenPt,
-      totalYes,
-      totalNo,
-      totalNa,
-      trajectoryDelta,
-    };
-  }, [lastTenTrendPoints, stats]);
-
+  // Single-report Yes/No compliance pie metrics (strictly for this report only)
   const activePieMetrics = useMemo(() => {
-    const yes =
-      pieScope === 'current' ? stats.yes : trendSummary.totalYes;
-    const no =
-      pieScope === 'current' ? stats.no : trendSummary.totalNo;
-    const na =
-      pieScope === 'current' ? stats.na : trendSummary.totalNa;
+    const yes = stats.yes;
+    const no = stats.no;
+    const na = stats.na;
     const applicable = yes + no;
     const yesPct = applicable > 0 ? Math.round((yes / applicable) * 100) : 0;
     const noPct = applicable > 0 ? 100 - yesPct : 0;
@@ -388,10 +207,7 @@ export function PublicOnlineReportView({
         : yes > 0
           ? `${yes} : 0`
           : '0 : 0';
-    const scopeLabel =
-      pieScope === 'current'
-        ? `This Report (${reportNo})`
-        : `Last ${trendSummary.count} Store Audits Combined (${branchName})`;
+    const scopeLabel = `This Report Only (${reportNo})`;
 
     const slices =
       applicable > 0
@@ -433,7 +249,7 @@ export function PublicOnlineReportView({
       scopeLabel,
       slices,
     };
-  }, [pieScope, stats, trendSummary, reportNo, branchName]);
+  }, [stats, reportNo]);
 
   const handleCopyPublicUrl = async () => {
     try {
@@ -742,43 +558,22 @@ export function PublicOnlineReportView({
                 <h2 className="text-sm font-bold text-slate-950 flex items-center gap-2">
                   <BarChart3 className="w-4 h-4 text-red-700" />
                   <span>
-                    Compliance Analytics &amp; Store Trend Graphs — {branchName}
+                    Report Compliance Graphs — {branchName} ({reportNo})
                   </span>
                 </h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Interactive Yes/No compliance ratio pie chart, 10-inspection
-                  store compliance rate trend, and category breakdown (Sections{' '}
-                  {SECTION_RANGE_LABEL}).
+                  Interactive Yes/No compliance ratio pie chart and section
+                  compliance breakdown (Sections {SECTION_RANGE_LABEL}) for this
+                  inspection report only.
                 </p>
               </div>
-              <div className="no-print inline-flex items-center p-0.5 bg-slate-100 rounded-lg self-start sm:self-center">
-                <button
-                  type="button"
-                  onClick={() => setPieScope('current')}
-                  className={`px-2.5 h-7 text-xs font-medium rounded-md transition-colors ${
-                    pieScope === 'current'
-                      ? 'bg-white text-slate-950 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  This Report ({reportNo})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setPieScope('branch_10')}
-                  className={`px-2.5 h-7 text-xs font-medium rounded-md transition-colors ${
-                    pieScope === 'branch_10'
-                      ? 'bg-white text-slate-950 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  Last {trendSummary.count} Store Audits
-                </button>
-              </div>
+              <span className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono font-semibold bg-slate-100 text-slate-800 self-start sm:self-center">
+                {reportNo}
+              </span>
             </div>
 
             <div className="p-5 space-y-6">
-              {/* Row 1: Yes/No Pie Chart + Last 10 Inspections Trend Area Chart */}
+              {/* Row 1: Yes/No Pie Chart + Section A–Q Compliance Column Chart (This Report Only) */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
                 {/* Left Card: Yes/No Compliance Pie Chart */}
                 <div className="lg:col-span-5 bg-slate-50/70 border border-slate-200 rounded-xl p-4 flex flex-col justify-between space-y-3">
@@ -964,22 +759,18 @@ export function PublicOnlineReportView({
                   </div>
                 </div>
 
-                {/* Right Card: Store Compliance Rate Trend (Last 10 Inspections) */}
+                {/* Right Card: Section Compliance Score Graph (Sections A–Q for This Report) */}
                 <div className="lg:col-span-7 border border-slate-200 rounded-xl p-4 flex flex-col justify-between space-y-3 bg-white">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
                     <div>
                       <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wide">
-                        Store Compliance Rate Trend (Last{' '}
-                        {lastTenTrendPoints.length}{' '}
-                        {lastTenTrendPoints.length === 1
-                          ? 'Inspection'
-                          : 'Inspections'}
-                        )
+                        Section Compliance Score Graph (Sections{' '}
+                        {SECTION_RANGE_LABEL} — {reportNo})
                       </h3>
                       <div className="flex flex-wrap items-center gap-4 mt-1">
                         <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                          <span className="w-3 h-0.5 bg-red-700 inline-block" />
-                          Compliance Rate (%)
+                          <span className="w-2.5 h-2.5 rounded-xs bg-emerald-600 inline-block" />
+                          Section Score (%)
                         </span>
                         <span className="inline-flex items-center gap-1.5 text-emerald-700">
                           <span className="w-3 border-t border-dashed border-emerald-600 inline-block" />
@@ -987,82 +778,38 @@ export function PublicOnlineReportView({
                         </span>
                       </div>
                     </div>
-
-                    {trendSummary.trajectoryDelta !== null && (
-                      <div
-                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-bold font-mono tabular-nums ${
-                          trendSummary.trajectoryDelta > 0
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                            : trendSummary.trajectoryDelta < 0
-                              ? 'bg-red-50 text-red-700 border border-red-200'
-                              : 'bg-slate-100 text-slate-700'
-                        }`}
-                      >
-                        {trendSummary.trajectoryDelta > 0 ? (
-                          <TrendingUp className="w-3.5 h-3.5" />
-                        ) : trendSummary.trajectoryDelta < 0 ? (
-                          <TrendingDown className="w-3.5 h-3.5" />
-                        ) : null}
-                        {trendSummary.trajectoryDelta > 0
-                          ? `+${trendSummary.trajectoryDelta}%`
-                          : `${trendSummary.trajectoryDelta}%`}{' '}
-                        trend
-                      </div>
-                    )}
+                    <span className="font-mono text-xs font-bold text-slate-800 bg-slate-100 border border-slate-200 px-2.5 py-1 rounded-md">
+                      Overall:{' '}
+                      {stats.complianceRate !== null
+                        ? `${stats.complianceRate}% (${stats.tenPointScore}/10)`
+                        : 'N/A'}
+                    </span>
                   </div>
 
-                  {/* Interactive SVG Area / Line Chart */}
+                  {/* Interactive SVG Column Chart for Sections A–Q of This Report */}
                   <div className="h-56 w-full relative">
                     {(() => {
                       const svgW = 620;
                       const svgH = 220;
                       const padL = 42;
-                      const padR = 20;
+                      const padR = 16;
                       const padT = 16;
                       const padB = 34;
                       const plotW = svgW - padL - padR;
                       const plotH = svgH - padT - padB;
-                      const count = lastTenTrendPoints.length;
+                      const rows = stats.categoryRows;
+                      const count = rows.length;
+                      const slotW = count > 0 ? plotW / count : plotW;
+                      const barW = Math.max(10, Math.min(22, slotW * 0.62));
 
-                      const xForIndex = (idx: number) =>
-                        count <= 1
-                          ? padL + plotW / 2
-                          : padL + (idx / (count - 1)) * plotW;
                       const yForPct = (pct: number) =>
                         padT +
                         plotH -
                         (Math.max(0, Math.min(100, pct)) / 100) * plotH;
 
-                      const coords = lastTenTrendPoints.map((pt, idx) => ({
-                        pt,
-                        x: xForIndex(idx),
-                        y: yForPct(pt.complianceRate),
-                      }));
-
-                      const linePath = coords
-                        .map(
-                          (c, idx) =>
-                            `${idx === 0 ? 'M' : 'L'} ${c.x.toFixed(
-                              1
-                            )} ${c.y.toFixed(1)}`
-                        )
-                        .join(' ');
-
-                      const areaPath =
-                        coords.length > 1
-                          ? `${linePath} L ${coords[
-                              coords.length - 1
-                            ].x.toFixed(1)} ${(padT + plotH).toFixed(
-                              1
-                            )} L ${coords[0].x.toFixed(1)} ${(
-                              padT + plotH
-                            ).toFixed(1)} Z`
-                          : '';
-
                       const target85Y = yForPct(85);
-                      const hoveredCoord =
-                        coords.find((c) => c.pt.id === hoveredTrendPointId) ??
-                        null;
+                      const hoveredRow =
+                        rows.find((r) => r.code === hoveredSectionCode) ?? null;
 
                       return (
                         <>
@@ -1070,29 +817,8 @@ export function PublicOnlineReportView({
                             viewBox={`0 0 ${svgW} ${svgH}`}
                             className="w-full h-full select-none overflow-visible"
                             role="img"
-                            aria-label={`Compliance rate trend chart for ${branchName}`}
+                            aria-label={`Section compliance score chart for ${reportNo}`}
                           >
-                            <defs>
-                              <linearGradient
-                                id="publicReportComplianceFill"
-                                x1="0"
-                                y1="0"
-                                x2="0"
-                                y2="1"
-                              >
-                                <stop
-                                  offset="5%"
-                                  stopColor="#b91c1c"
-                                  stopOpacity={0.22}
-                                />
-                                <stop
-                                  offset="95%"
-                                  stopColor="#b91c1c"
-                                  stopOpacity={0.02}
-                                />
-                              </linearGradient>
-                            </defs>
-
                             {[0, 25, 50, 75, 100].map((tick) => {
                               const ty = yForPct(tick);
                               return (
@@ -1130,95 +856,92 @@ export function PublicOnlineReportView({
                               strokeWidth={1.5}
                             />
 
-                            {areaPath && (
-                              <path
-                                d={areaPath}
-                                fill="url(#publicReportComplianceFill)"
-                              />
-                            )}
+                            {rows.map((cat, idx) => {
+                              const centerX = padL + idx * slotW + slotW / 2;
+                              const barX = centerX - barW / 2;
+                              const pct = cat.score ?? 0;
+                              const barY = yForPct(pct);
+                              const barH = Math.max(2, padT + plotH - barY);
+                              const isHovered = hoveredSectionCode === cat.code;
+                              const fill =
+                                cat.score === null
+                                  ? '#cbd5e1'
+                                  : cat.score >= 85
+                                    ? '#059669'
+                                    : cat.score >= 70
+                                      ? '#f59e0b'
+                                      : '#dc2626';
 
-                            {linePath && (
-                              <path
-                                d={linePath}
-                                fill="none"
-                                stroke="#b91c1c"
-                                strokeWidth={2.5}
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            )}
-
-                            {coords.map(({ pt, x, y }) => {
-                              const isHovered = hoveredTrendPointId === pt.id;
-                              const isCurrent = pt.isCurrentReport;
                               return (
                                 <g
-                                  key={pt.id}
+                                  key={cat.code}
                                   onMouseEnter={() =>
-                                    setHoveredTrendPointId(pt.id)
+                                    setHoveredSectionCode(cat.code)
                                   }
                                   onMouseLeave={() =>
-                                    setHoveredTrendPointId(null)
+                                    setHoveredSectionCode(null)
                                   }
                                   className="cursor-pointer"
+                                  style={{
+                                    opacity:
+                                      hoveredSectionCode && !isHovered
+                                        ? 0.75
+                                        : 1,
+                                  }}
                                 >
-                                  <text
-                                    x={x}
-                                    y={svgH - 10}
-                                    textAnchor="middle"
-                                    fill={isCurrent ? '#b91c1c' : '#64748b'}
-                                    className={`text-[10px] font-mono ${
-                                      isCurrent ? 'font-bold' : ''
-                                    }`}
-                                  >
-                                    {pt.axisLabel}
-                                  </text>
-                                  <circle
-                                    cx={x}
-                                    cy={y}
-                                    r={14}
+                                  <rect
+                                    x={centerX - slotW / 2}
+                                    y={padT}
+                                    width={slotW}
+                                    height={plotH + padB}
                                     fill="transparent"
                                   />
-                                  <circle
-                                    cx={x}
-                                    cy={y}
-                                    r={isHovered || isCurrent ? 6 : 4.5}
-                                    fill={isCurrent ? '#059669' : '#b91c1c'}
-                                    stroke="#ffffff"
-                                    strokeWidth={2}
+                                  <rect
+                                    x={barX}
+                                    y={barY}
+                                    width={barW}
+                                    height={barH}
+                                    rx={3}
+                                    fill={fill}
                                   />
+                                  <text
+                                    x={centerX}
+                                    y={svgH - 11}
+                                    textAnchor="middle"
+                                    fill={isHovered ? '#0f172a' : '#475569'}
+                                    className={`text-[10.5px] font-mono ${
+                                      isHovered ? 'font-bold' : ''
+                                    }`}
+                                  >
+                                    {cat.code}
+                                  </text>
                                 </g>
                               );
                             })}
                           </svg>
 
-                          {hoveredCoord && (
+                          {hoveredRow && (
                             <div className="pointer-events-none absolute top-2 right-2 bg-slate-950 text-white px-3.5 py-2.5 rounded-lg shadow-lg border border-slate-800 text-xs space-y-1 z-10 max-w-xs">
-                              <div className="font-mono font-bold text-white">
-                                {hoveredCoord.pt.reportNo}
-                                {hoveredCoord.pt.isCurrentReport
-                                  ? ' (Current Report)'
-                                  : ''}
-                              </div>
-                              <div className="text-slate-300">
-                                {hoveredCoord.pt.dateDisplay} · Inspector:{' '}
-                                {hoveredCoord.pt.inspectedBy}
+                              <div className="font-bold text-white">
+                                Section {hoveredRow.code}. {hoveredRow.title}
                               </div>
                               <div className="pt-1 border-t border-slate-800 flex items-center justify-between gap-4">
                                 <span className="text-slate-400">
-                                  Compliance Rate:
+                                  Section Score:
                                 </span>
                                 <span className="font-mono font-bold text-emerald-400">
-                                  {hoveredCoord.pt.complianceRate}% (
-                                  {hoveredCoord.pt.tenPtScore} / 10 pts)
+                                  {hoveredRow.score !== null
+                                    ? `${hoveredRow.score}% (${hoveredRow.tenPointScore} / 10 pts)`
+                                    : 'N/A'}
                                 </span>
                               </div>
                               <div className="flex items-center justify-between gap-4">
                                 <span className="text-slate-400">
-                                  Yes / No Ratio:
+                                  Items Breakdown:
                                 </span>
                                 <span className="font-mono font-semibold text-white">
-                                  {hoveredCoord.pt.yesNoRatioText}
+                                  {hoveredRow.yes} Yes · {hoveredRow.no} No ·{' '}
+                                  {hoveredRow.na} N/A
                                 </span>
                               </div>
                             </div>
@@ -1228,24 +951,26 @@ export function PublicOnlineReportView({
                     })()}
                   </div>
 
-                  {/* Store Trend Summary Footer Strip */}
+                  {/* Single-Report Section Summary Footer Strip */}
                   <div className="grid grid-cols-3 divide-x divide-slate-200 bg-slate-50 border border-slate-200 rounded-lg text-center">
                     <div className="p-2">
                       <div className="text-[10.5px] font-semibold text-slate-500">
-                        Store Avg ({trendSummary.count}{' '}
-                        {trendSummary.count === 1 ? 'Audit' : 'Audits'})
+                        Sections ≥85% Target
                       </div>
-                      <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                        {trendSummary.avgRate !== null
-                          ? `${trendSummary.avgRate}% (${trendSummary.avgTenPt}/10)`
-                          : '—'}
+                      <div className="text-sm font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
+                        {
+                          stats.categoryRows.filter(
+                            (c) => c.score !== null && c.score >= 85
+                          ).length
+                        }{' '}
+                        / {TOTAL_SECTIONS_COUNT}
                       </div>
                     </div>
                     <div className="p-2">
                       <div className="text-[10.5px] font-semibold text-slate-500">
                         This Report Score
                       </div>
-                      <div className="text-sm font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
+                      <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
                         {stats.complianceRate !== null
                           ? `${stats.complianceRate}% (${stats.tenPointScore}/10)`
                           : '—'}
@@ -1253,10 +978,10 @@ export function PublicOnlineReportView({
                     </div>
                     <div className="p-2">
                       <div className="text-[10.5px] font-semibold text-slate-500">
-                        Total Yes / No
+                        This Report Yes / No
                       </div>
                       <div className="text-sm font-bold font-mono tabular-nums text-slate-900 mt-0.5">
-                        {trendSummary.totalYes}Y / {trendSummary.totalNo}N
+                        {stats.yes}Y / {stats.no}N
                       </div>
                     </div>
                   </div>

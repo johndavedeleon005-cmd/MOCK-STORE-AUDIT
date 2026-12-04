@@ -5147,17 +5147,15 @@ export default function App() {
           <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center p-6 text-center space-y-3">
             <Loader2 className="w-8 h-8 animate-spin text-red-700" />
             <div className="text-sm font-bold text-slate-900">
-              Loading Public Read-Only Online Inspection Report &amp; Graphs…
+              Loading Online Report View…
             </div>
             <p className="text-xs text-slate-500">
-              Fetching live compliance data, photo proofs, and store trend
-              analytics
+              Fetching report compliance data, graphs, and photo proofs
             </p>
           </div>
         ) : (
           <PublicOnlineReportView
             report={report}
-            branchHistoryReports={[...cloudReports, ...sharedReports]}
             isExportingPdf={isExporting}
             onExportPdf={handleExportPdf}
             onOpenQrModal={() => setIsQrModalOpen(true)}

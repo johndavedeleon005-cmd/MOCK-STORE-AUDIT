@@ -343,8 +343,8 @@ export function ShareReportModal({
                 <p className="text-slate-600 leading-relaxed">
                   Anyone who scans this QR code can view a read-only online copy
                   of <strong>{reportNo}</strong> ({REPORT_CC_LINE}), including
-                  its Yes/No Compliance Pie Chart, 10-Inspection Store Trend
-                  Graph, and Section Breakdown without signing in.
+                  its Yes/No Compliance Pie Chart and Section Compliance
+                  Breakdown Graph for this report only without signing in.
                 </p>
                 <div className="flex items-center gap-2">
                   <input

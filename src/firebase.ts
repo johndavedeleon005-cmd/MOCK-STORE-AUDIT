@@ -72,16 +72,36 @@ export const googleProvider = new GoogleAuthProvider();
 googleProvider.addScope(GMAIL_SEND_SCOPE);
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-// Keep Gmail OAuth access token strictly in memory (never in localStorage/sessionStorage)
+// Keep Gmail OAuth access token and Firebase ID token strictly in memory (never in localStorage/sessionStorage)
 let cachedGmailAccessToken: string | null = null;
 let cachedGmailAccountEmail: string | null = null;
+let cachedFirebaseIdToken: string | null = null;
 
 onAuthStateChanged(auth, (currentUser) => {
   if (!currentUser) {
     cachedGmailAccessToken = null;
     cachedGmailAccountEmail = null;
+    cachedFirebaseIdToken = null;
+    return;
   }
+  void (async () => {
+    try {
+      const idToken = await currentUser.getIdToken();
+      cachedFirebaseIdToken = idToken;
+      await fetch('/api/users/me', {
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+        },
+      });
+    } catch {
+      // Ignore transient network errors during background user sync
+    }
+  })();
 });
+
+export function getFirebaseIdTokenInMemory(): string | null {
+  return cachedFirebaseIdToken;
+}
 
 export function getGmailAccessToken(): string | null {
   return cachedGmailAccessToken;

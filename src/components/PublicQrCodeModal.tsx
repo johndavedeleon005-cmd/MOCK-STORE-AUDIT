@@ -227,9 +227,9 @@ export function PublicQrCodeModal({
             </div>
             <ul className="text-[11.5px] text-slate-600 space-y-1 pl-4 list-disc">
               <li>
-                <strong>Interactive Compliance Graphs:</strong> Yes/No
-                Compliance Pie Chart, 10-Inspection Store Compliance Rate Trend,
-                and Section A–Q Breakdown Chart
+                <strong>Interactive Report Compliance Graphs:</strong> Yes/No
+                Compliance Pie Chart and Section A–Q Compliance Score Graph for
+                this report only
               </li>
               <li>
                 <strong>Executive Summary &amp; Deviations:</strong> Overall{' '}
