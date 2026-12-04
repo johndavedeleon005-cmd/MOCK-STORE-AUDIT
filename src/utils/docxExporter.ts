@@ -28,6 +28,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   SECTION_RANGE_LABEL,
   createEmptyResponse,
   formatDisplayDate,
@@ -880,7 +881,7 @@ export async function exportInspectionToDocx(
 
   children.push(
     makeTextParagraph(
-      `Quality Assurance Department   ·   ${REPORT_CC_LINE}   ·   Basis Form #: ${docNo}   ·   Revision No.: ${revNo}`,
+      `Quality Assurance Department   ·   ${REPORT_CREATED_BY_LINE}   ·   ${REPORT_CC_LINE}   ·   Basis Form #: ${docNo}   ·   Revision No.: ${revNo}`,
       {
         bold: true,
         sizeHalfPts: 15,
@@ -1376,8 +1377,8 @@ export async function exportInspectionToDocx(
       alignment: AlignmentType.RIGHT,
       children: [
         new TextRun({
-          text: `${REPORT_CC_LINE}   |   ${IQAF_BASIS_STATEMENT}   |   Page `,
-          size: 14,
+          text: `${REPORT_CREATED_BY_LINE}   |   ${IQAF_BASIS_STATEMENT}   |   Page `,
+          size: 13,
           color: '475569',
           font: 'Calibri',
         }),

@@ -13,6 +13,7 @@ import {
 import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
+  REPORT_CREATED_BY_LINE,
   TOTAL_ITEMS_COUNT,
 } from '../data/checklistData';
 import {
@@ -842,7 +843,10 @@ export function EmailReportModal({
                 {/* Email Footer Preview Note */}
                 <div className="pt-2 border-t border-slate-200 text-[11px] text-slate-500 space-y-0.5">
                   <div className="font-mono font-semibold text-slate-700">
-                    Report No.: {reportData.reportNo} · {REPORT_CC_LINE}
+                    Report No.: {reportData.reportNo}
+                  </div>
+                  <div className="font-semibold text-slate-700">
+                    {REPORT_CREATED_BY_LINE}
                   </div>
                   <div>{IQAF_BASIS_STATEMENT}</div>
                 </div>

@@ -21,6 +21,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   SECTION_RANGE_LABEL,
   TOTAL_ITEMS_COUNT,
   TOTAL_SECTIONS_COUNT,
@@ -897,8 +898,12 @@ export function InspectionSummaryView({
               Sign-Off &amp; Verification
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Quality Assurance Department · Basis Form #:{' '}
-              {report.meta.documentationNo} (Rev. {report.meta.revisionNo}) ·{' '}
+              Quality Assurance Department ·{' '}
+              <span className="font-semibold text-slate-700">
+                {REPORT_CREATED_BY_LINE}
+              </span>{' '}
+              · Basis Form #: {report.meta.documentationNo} (Rev.{' '}
+              {report.meta.revisionNo}) ·{' '}
               <span className="font-mono font-semibold text-slate-700">
                 Report No.: {reportNo}
               </span>
@@ -976,7 +981,10 @@ export function InspectionSummaryView({
         <div className="space-y-1 flex-1">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
             <span className="font-mono font-semibold text-slate-700 tabular-nums">
-              Report No.: {reportNo} · {REPORT_CC_LINE}
+              Report No.: {reportNo}
+            </span>
+            <span className="font-semibold text-slate-700">
+              {REPORT_CREATED_BY_LINE}
             </span>
             <span>{IQAF_BASIS_STATEMENT}</span>
           </div>

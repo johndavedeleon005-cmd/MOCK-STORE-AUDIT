@@ -24,6 +24,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   SECTION_RANGE_LABEL,
   TOTAL_ITEMS_COUNT,
   TOTAL_SECTIONS_COUNT,
@@ -586,6 +587,9 @@ export function PublicOnlineReportView({
                   {` · Form: ${report.meta.documentationNo || 'IQAF-005'} (Rev. ${
                     report.meta.revisionNo || '0'
                   })`}
+                </p>
+                <p className="text-[11.5px] font-semibold text-slate-800">
+                  {REPORT_CREATED_BY_LINE}
                 </p>
                 <p className="text-[11px] text-slate-500">
                   {IQAF_BASIS_STATEMENT}
@@ -1762,7 +1766,10 @@ export function PublicOnlineReportView({
 
           <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
             <span className="font-mono font-bold text-slate-900">
-              Report No.: {reportNo} · {REPORT_CC_LINE}
+              Report No.: {reportNo}
+            </span>
+            <span className="font-semibold text-slate-800">
+              {REPORT_CREATED_BY_LINE}
             </span>
             <span>
               Basis Form #: {report.meta.documentationNo || 'IQAF-005'} ·
@@ -1822,6 +1829,9 @@ export function PublicOnlineReportView({
                   </span>
                   . Please handle all report data and photographic evidence in
                   accordance with company confidentiality policies.
+                </p>
+                <p className="font-semibold text-slate-800">
+                  {REPORT_CREATED_BY_LINE}
                 </p>
               </div>
 

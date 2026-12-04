@@ -18,6 +18,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   SECTION_RANGE_LABEL,
   TOTAL_SECTIONS_COUNT,
   formatDisplayDate,
@@ -734,6 +735,7 @@ export function ReportPreview({
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-900">
             <span className="font-bold">Quality Assurance Department</span>
+            <span className="font-bold">{REPORT_CREATED_BY_LINE}</span>
             <span className="font-bold">{REPORT_CC_LINE}</span>
             <span>
               Basis Form #: {report.meta.documentationNo || 'IQAF-005'}
@@ -746,7 +748,10 @@ export function ReportPreview({
             <div className="space-y-1 flex-1 min-w-[220px]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono font-bold text-zinc-900 tabular-nums">
-                  Report No.: {reportNo} · {REPORT_CC_LINE}
+                  Report No.: {reportNo}
+                </span>
+                <span className="font-semibold text-zinc-800">
+                  {REPORT_CREATED_BY_LINE}
                 </span>
                 <span>
                   Basis: {report.meta.documentationNo || 'IQAF-005'} Store
@@ -1153,6 +1158,7 @@ export function ReportPreview({
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-900">
               <span className="font-bold">Quality Assurance Department</span>
+              <span className="font-bold">{REPORT_CREATED_BY_LINE}</span>
               <span className="font-bold">{REPORT_CC_LINE}</span>
               <span>
                 Basis Form #: {report.meta.documentationNo || 'IQAF-005'}
@@ -1165,7 +1171,10 @@ export function ReportPreview({
               <div className="space-y-1 flex-1 min-w-[220px]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-mono font-bold text-zinc-900 tabular-nums">
-                    Report No.: {reportNo} · {REPORT_CC_LINE}
+                    Report No.: {reportNo}
+                  </span>
+                  <span className="font-semibold text-zinc-800">
+                    {REPORT_CREATED_BY_LINE}
                   </span>
                   <span>
                     Basis: {report.meta.documentationNo || 'IQAF-005'} Store
@@ -1433,6 +1442,7 @@ export function ReportPreview({
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-900">
               <span className="font-bold">Quality Assurance Department</span>
+              <span className="font-bold">{REPORT_CREATED_BY_LINE}</span>
               <span className="font-bold">{REPORT_CC_LINE}</span>
               <span>
                 Basis Form #: {report.meta.documentationNo || 'IQAF-005'}
@@ -1445,7 +1455,10 @@ export function ReportPreview({
               <div className="space-y-1 flex-1 min-w-[220px]">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-mono font-bold text-zinc-900 tabular-nums">
-                    Report No.: {reportNo} · {REPORT_CC_LINE}
+                    Report No.: {reportNo}
+                  </span>
+                  <span className="font-semibold text-zinc-800">
+                    {REPORT_CREATED_BY_LINE}
                   </span>
                   <span>
                     Basis: {report.meta.documentationNo || 'IQAF-005'} Store

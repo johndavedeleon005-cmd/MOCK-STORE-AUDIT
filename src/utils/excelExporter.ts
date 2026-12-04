@@ -8,6 +8,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   SECTION_RANGE_LABEL,
   TOTAL_ITEMS_COUNT,
   TOTAL_SECTIONS_COUNT,
@@ -291,7 +292,7 @@ export async function exportInspectionToExcel(
   summaryAoa.push([]);
   summaryAoa.push([
     `Report No.: ${reportNo}`,
-    REPORT_CC_LINE,
+    REPORT_CREATED_BY_LINE,
     '',
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
@@ -460,7 +461,7 @@ export async function exportInspectionToExcel(
   checklistAoa.push([]);
   checklistAoa.push([
     `Report No.: ${reportNo}`,
-    REPORT_CC_LINE,
+    REPORT_CREATED_BY_LINE,
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
   ]);
@@ -552,7 +553,7 @@ export async function exportInspectionToExcel(
   capaAoa.push([]);
   capaAoa.push([
     `Report No.: ${reportNo}`,
-    REPORT_CC_LINE,
+    REPORT_CREATED_BY_LINE,
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
   ]);
@@ -657,7 +658,7 @@ export async function exportInspectionToExcel(
   photosAoa.push([]);
   photosAoa.push([
     `Report No.: ${reportNo}`,
-    REPORT_CC_LINE,
+    REPORT_CREATED_BY_LINE,
     '',
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
@@ -796,7 +797,7 @@ export async function exportBlankChecklistExcel(): Promise<void> {
   checklistAoa.push([]);
   checklistAoa.push([
     'Report No.:',
-    REPORT_CC_LINE,
+    REPORT_CREATED_BY_LINE,
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
   ]);

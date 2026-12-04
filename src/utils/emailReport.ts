@@ -4,6 +4,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   TOTAL_ITEMS_COUNT,
   createEmptyResponse,
   formatDisplayDate,
@@ -251,7 +252,8 @@ export function buildEmailPlainText({
   lines.push(buildDeviationsPlainText(reportData.deviations));
   lines.push('');
   lines.push('-'.repeat(64));
-  lines.push(`Report No.: ${reportData.reportNo}  |  ${REPORT_CC_LINE}`);
+  lines.push(`Report No.: ${reportData.reportNo}`);
+  lines.push(REPORT_CREATED_BY_LINE);
   lines.push(IQAF_BASIS_STATEMENT);
   lines.push(REPORT_CONFIDENTIALITY_NOTICE);
 
@@ -441,7 +443,10 @@ export function buildEmailHtml({
             <tr>
               <td style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 24px;font-size:11px;color:#64748b;line-height:1.5;">
                 <div style="font-family:monospace;font-weight:700;color:#334155;">
-                  Report No.: ${escapeHtml(reportData.reportNo)} · ${escapeHtml(REPORT_CC_LINE)}
+                  Report No.: ${escapeHtml(reportData.reportNo)}
+                </div>
+                <div style="font-weight:600;color:#334155;">
+                  ${escapeHtml(REPORT_CREATED_BY_LINE)}
                 </div>
                 <div>${escapeHtml(IQAF_BASIS_STATEMENT)}</div>
                 <div style="margin-top:4px;font-style:italic;color:#64748b;">

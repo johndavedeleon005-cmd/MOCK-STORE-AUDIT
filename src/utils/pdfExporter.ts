@@ -9,6 +9,7 @@ import {
   IQAF_BASIS_STATEMENT,
   REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
+  REPORT_CREATED_BY_LINE,
   SECTION_RANGE_LABEL,
   TOTAL_SECTIONS_COUNT,
   createEmptyResponse,
@@ -635,6 +636,11 @@ async function renderReportIntoPdf(
 
     doc.setFont('helvetica', 'bold');
     doc.text(REPORT_CC_LINE, pageWidth - marginX, deptY, { align: 'right' });
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.0);
+    doc.setTextColor(30, 41, 59);
+    doc.text(REPORT_CREATED_BY_LINE, marginX, deptY + 4.2);
 
     if (qrDataUrl) {
       const qrBoxY = deptY + 2.2;
@@ -1319,13 +1325,13 @@ function drawDocumentFooters(
       doc.line(marginX, pageHeight - 12.5, pageWidth - marginX, pageHeight - 12.5);
 
       doc.setFont('helvetica', 'bold');
-      doc.setFontSize(7.0);
+      doc.setFontSize(6.6);
       doc.setTextColor(17, 17, 17);
       const footerReportText = options?.isBlankTemplate
-        ? `Report No.: ____________________________   |   ${REPORT_CC_LINE}`
-        : `Report No.: ${seg.reportNo}   |   ${REPORT_CC_LINE}`;
+        ? `Report No.: ____________________________   |   ${REPORT_CREATED_BY_LINE}`
+        : `Report No.: ${seg.reportNo}   |   ${REPORT_CREATED_BY_LINE}`;
       doc.text(footerReportText, marginX, pageHeight - 9.0, {
-        maxWidth: contentWidth - 76,
+        maxWidth: contentWidth - 65,
       });
 
       doc.setFont('helvetica', 'normal');
