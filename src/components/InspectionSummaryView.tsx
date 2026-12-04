@@ -12,12 +12,14 @@ import {
   Images,
   Loader2,
   Mail,
+  QrCode,
   Save,
 } from 'lucide-react';
 import {
   ALL_CHECKLIST_ITEMS,
   CHECKLIST_SECTIONS,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   SECTION_RANGE_LABEL,
   TOTAL_ITEMS_COUNT,
@@ -35,6 +37,8 @@ import type {
 } from '../types/inspection';
 import { formatTakenTimestamp } from '../utils/imageUtils';
 import { collectIndexedPhotos } from '../utils/pdfExporter';
+import { buildPublicReportUrl } from '../utils/qrCodeGenerator';
+import { QrCodeSvg } from './QrCodeSvg';
 import { SignaturePad } from './SignaturePad';
 
 interface InspectionSummaryViewProps {
@@ -55,6 +59,7 @@ interface InspectionSummaryViewProps {
   ) => void;
   onOpenReportPreview: () => void;
   onOpenPhotoVault: () => void;
+  onOpenQrModal?: () => void;
   onEmailReport: () => void;
   onExportPdf: () => Promise<void>;
   onExportExcel: () => Promise<void>;
@@ -80,6 +85,7 @@ export function InspectionSummaryView({
   onUpdateSignOff,
   onOpenReportPreview,
   onOpenPhotoVault,
+  onOpenQrModal,
   onEmailReport,
   onExportPdf,
   onExportExcel,
@@ -226,7 +232,8 @@ export function InspectionSummaryView({
               : ''}
             {report.meta.inspectedBy
               ? ` · Inspector: ${report.meta.inspectedBy}`
-              : ''}
+              : ''}{' '}
+            · <span className="font-mono font-semibold text-slate-700">{REPORT_CC_LINE}</span>
           </p>
           <p className="text-[11px] text-slate-500 mt-0.5">
             {IQAF_BASIS_STATEMENT}
@@ -234,6 +241,17 @@ export function InspectionSummaryView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onOpenQrModal && (
+            <button
+              type="button"
+              onClick={onOpenQrModal}
+              className="inline-flex items-center gap-1.5 px-3.5 h-9 text-xs font-semibold text-slate-900 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap"
+              title="Open Public Read-Only Online Report & Graphs QR Code"
+            >
+              <QrCode className="w-3.5 h-3.5 text-red-700" />
+              QR Code
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenReportPreview}
@@ -953,17 +971,39 @@ export function InspectionSummaryView({
         </div>
       </section>
 
-      {/* Footer with automatic Report No., IQAF-005 basis, and confidentiality notice */}
-      <footer className="pt-2.5 border-t border-slate-200 space-y-1 text-[11px] text-slate-500">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-          <span className="font-mono font-semibold text-slate-700 tabular-nums">
-            Report No.: {reportNo}
-          </span>
-          <span>{IQAF_BASIS_STATEMENT}</span>
+      {/* Footer with automatic Report No., IQAF-005 basis, QR Code, and confidentiality notice */}
+      <footer className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-[11px] text-slate-500">
+        <div className="space-y-1 flex-1">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+            <span className="font-mono font-semibold text-slate-700 tabular-nums">
+              Report No.: {reportNo} · {REPORT_CC_LINE}
+            </span>
+            <span>{IQAF_BASIS_STATEMENT}</span>
+          </div>
+          <p className="text-[10.5px] italic text-slate-400">
+            {REPORT_CONFIDENTIALITY_NOTICE}
+          </p>
         </div>
-        <p className="text-[10.5px] italic text-slate-400">
-          {REPORT_CONFIDENTIALITY_NOTICE}
-        </p>
+        <button
+          type="button"
+          onClick={onOpenQrModal}
+          className="inline-flex items-center gap-2.5 p-2 bg-white border border-slate-200 hover:border-slate-300 rounded-lg text-left shrink-0 self-start sm:self-center transition-colors"
+          title="Click to enlarge Online Report View QR Code"
+        >
+          <QrCodeSvg
+            value={buildPublicReportUrl({ reportId: report.id })}
+            size={52}
+            marginModules={1}
+          />
+          <div className="text-[10.5px] leading-snug max-w-[145px]">
+            <div className="font-bold text-slate-900">
+              Online Report View
+            </div>
+            <div className="text-slate-500">
+              Scan for read-only online report
+            </div>
+          </div>
+        </button>
       </footer>
     </div>
   );

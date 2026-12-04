@@ -6,6 +6,7 @@ import type {
 
 export const FORM_DOCUMENTATION_NO = 'IQAF-005';
 export const FORM_REVISION_NO = '0';
+export const REPORT_CC_LINE = 'CC:JHT/ECC';
 export const IQAF_BASIS_STATEMENT =
   'Basis: This store inspection checklist and report was prepared using IQAF-005 (Store Inspection Checklist, Rev. 0) as basis.';
 export const REPORT_CONFIDENTIALITY_NOTICE =

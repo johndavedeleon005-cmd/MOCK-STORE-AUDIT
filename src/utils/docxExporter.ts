@@ -26,6 +26,7 @@ import {
   FORM_REVISION_NO,
   HOW_TO_FILL_INSTRUCTION,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   SECTION_RANGE_LABEL,
   createEmptyResponse,
@@ -47,6 +48,10 @@ import {
   loadJiangNanLogoForPdf,
 } from './imageUtils';
 import { collectIndexedPhotos, type IndexedPhotoProof } from './pdfExporter';
+import {
+  buildPublicReportUrl,
+  generateQrCodeDataUrl,
+} from './qrCodeGenerator';
 
 // 8.5in Letter portrait with 0.5in left/right margins => 7.5in = 10,800 dxa (twips)
 const PAGE_CONTENT_TWIPS = 10800;
@@ -875,7 +880,7 @@ export async function exportInspectionToDocx(
 
   children.push(
     makeTextParagraph(
-      `Quality Assurance Department   ·   Basis Form #: ${docNo}   ·   Revision No.: ${revNo}`,
+      `Quality Assurance Department   ·   ${REPORT_CC_LINE}   ·   Basis Form #: ${docNo}   ·   Revision No.: ${revNo}`,
       {
         bold: true,
         sizeHalfPts: 15,
@@ -884,6 +889,41 @@ export async function exportInspectionToDocx(
       }
     )
   );
+
+  if (!isBlankTemplate) {
+    const qrDataUrl = generateQrCodeDataUrl(
+      buildPublicReportUrl({ reportId: report.id }),
+      220,
+      2
+    );
+    const preparedQr = qrDataUrl
+      ? await prepareImageForDocx(qrDataUrl, 'image/png')
+      : null;
+    if (preparedQr) {
+      children.push(
+        new Paragraph({
+          alignment: AlignmentType.CENTER,
+          spacing: { before: 120, after: 40 },
+          children: [
+            new ImageRun({
+              type: preparedQr.type,
+              data: preparedQr.data,
+              transformation: { width: 68, height: 68 },
+            }),
+          ],
+        }),
+        makeTextParagraph(
+          'Online Report View — Scan for read-only online report',
+          {
+            sizeHalfPts: 13,
+            color: '475569',
+            align: AlignmentType.CENTER,
+            spaceAfter: 60,
+          }
+        )
+      );
+    }
+  }
 
   // =========================================================================
   // 4. SUMMARY & CAPA SECTION (Optional, omitted on Blank Sheet)
@@ -1304,8 +1344,8 @@ export async function exportInspectionToDocx(
         new TextRun({
           text:
             !isBlankTemplate && options.includeConfidentialWatermark
-              ? `CONFIDENTIAL  ·  ${docNo}  ·  Report No.: ${reportNo}`
-              : `${docNo}${reportNo ? `  ·  Report No.: ${reportNo}` : ''}`,
+              ? `CONFIDENTIAL  ·  ${docNo}  ·  Report No.: ${reportNo}  ·  ${REPORT_CC_LINE}`
+              : `${docNo}${reportNo ? `  ·  Report No.: ${reportNo}` : ''}  ·  ${REPORT_CC_LINE}`,
           size: 14,
           bold: !isBlankTemplate && options.includeConfidentialWatermark,
           color:
@@ -1336,7 +1376,7 @@ export async function exportInspectionToDocx(
       alignment: AlignmentType.RIGHT,
       children: [
         new TextRun({
-          text: `${IQAF_BASIS_STATEMENT}   |   Page `,
+          text: `${REPORT_CC_LINE}   |   ${IQAF_BASIS_STATEMENT}   |   Page `,
           size: 14,
           color: '475569',
           font: 'Calibri',

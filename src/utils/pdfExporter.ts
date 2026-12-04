@@ -7,6 +7,7 @@ import {
   FORM_REVISION_NO,
   HOW_TO_FILL_INSTRUCTION,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   SECTION_RANGE_LABEL,
   TOTAL_SECTIONS_COUNT,
@@ -27,6 +28,10 @@ import {
   getImageDimensions,
   loadJiangNanLogoForPdf,
 } from './imageUtils';
+import {
+  buildPublicReportUrl,
+  generateQrCodeDataUrl,
+} from './qrCodeGenerator';
 
 export interface IndexedPhotoProof {
   photoIndex: number;
@@ -482,7 +487,15 @@ async function renderReportIntoPdf(
   const sigLabelH = 8.8;
   const sigRowH = sigHeaderH + sigBoxH + sigLabelH; // 30.9mm per row
   const sigRowGap = 2.5;
-  const sigBlockTotalH = sigRowH * 2 + sigRowGap + 7.2; // ~71.5mm
+  const qrDataUrl = isBlankTemplate
+    ? ''
+    : generateQrCodeDataUrl(
+        buildPublicReportUrl({ reportId: report.id }),
+        240,
+        2
+      );
+  const sigBlockTotalH =
+    sigRowH * 2 + sigRowGap + (qrDataUrl ? 24.5 : 7.2);
 
   const primarySignOffCols = [
     {
@@ -619,6 +632,48 @@ async function renderReportIntoPdf(
       deptY,
       { align: 'center' }
     );
+
+    doc.setFont('helvetica', 'bold');
+    doc.text(REPORT_CC_LINE, pageWidth - marginX, deptY, { align: 'right' });
+
+    if (qrDataUrl) {
+      const qrBoxY = deptY + 2.2;
+      const qrSize = 14.5;
+      const qrBoxW = 66;
+      const qrBoxX = pageWidth - marginX - qrBoxW;
+      doc.setDrawColor(190, 195, 204);
+      doc.setLineWidth(0.18);
+      doc.setFillColor(255, 255, 255);
+      doc.rect(qrBoxX, qrBoxY, qrBoxW, qrSize + 1.6, 'FD');
+      try {
+        doc.addImage(
+          qrDataUrl,
+          'PNG',
+          qrBoxX + 1.0,
+          qrBoxY + 0.8,
+          qrSize,
+          qrSize
+        );
+      } catch {
+        // Ignore QR image draw error
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(6.8);
+      doc.setTextColor(15, 23, 42);
+      doc.text(
+        'Online Report View',
+        qrBoxX + qrSize + 2.5,
+        qrBoxY + 5.8
+      );
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(6.1);
+      doc.setTextColor(71, 85, 105);
+      doc.text(
+        'Scan for read-only online report',
+        qrBoxX + qrSize + 2.5,
+        qrBoxY + 9.4
+      );
+    }
   };
 
   // Sign-off block at bottom of main Store Inspection Checklist
@@ -1267,8 +1322,8 @@ function drawDocumentFooters(
       doc.setFontSize(7.0);
       doc.setTextColor(17, 17, 17);
       const footerReportText = options?.isBlankTemplate
-        ? 'Report No.: ____________________________'
-        : `Report No.: ${seg.reportNo}`;
+        ? `Report No.: ____________________________   |   ${REPORT_CC_LINE}`
+        : `Report No.: ${seg.reportNo}   |   ${REPORT_CC_LINE}`;
       doc.text(footerReportText, marginX, pageHeight - 9.0, {
         maxWidth: contentWidth - 76,
       });

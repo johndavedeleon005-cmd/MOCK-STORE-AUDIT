@@ -9,7 +9,7 @@ interface PhotoLightboxProps {
   itemText: string;
   readOnlyCaption?: boolean;
   onUpdateCaption?: (caption: string) => void;
-  onDelete: () => void;
+  onDelete?: () => void;
   onClose: () => void;
 }
 
@@ -116,17 +116,19 @@ export function PhotoLightbox({
               <Download className="w-3.5 h-3.5" />
               Save JPG
             </button>
-            <button
-              type="button"
-              onClick={() => {
-                onDelete();
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 px-3 h-9 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md transition-colors whitespace-nowrap"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Remove
-            </button>
+            {onDelete && !readOnlyCaption && (
+              <button
+                type="button"
+                onClick={() => {
+                  onDelete();
+                  onClose();
+                }}
+                className="inline-flex items-center gap-1.5 px-3 h-9 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 rounded-md transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Remove
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}

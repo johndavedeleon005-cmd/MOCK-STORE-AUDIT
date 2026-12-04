@@ -2,6 +2,7 @@ import {
   ALL_CHECKLIST_ITEMS,
   CHECKLIST_SECTIONS,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   TOTAL_ITEMS_COUNT,
   createEmptyResponse,
@@ -211,7 +212,7 @@ export function buildEmailPlainText({
       : 'N/A';
 
   lines.push('STORE INSPECTION COMPLIANCE SUMMARY');
-  lines.push(`Report No.: ${reportData.reportNo}`);
+  lines.push(`Report No.: ${reportData.reportNo}  |  ${REPORT_CC_LINE}`);
   lines.push(
     `Basis: ${reportData.documentationNo} (Rev. ${reportData.revisionNo})`
   );
@@ -250,7 +251,7 @@ export function buildEmailPlainText({
   lines.push(buildDeviationsPlainText(reportData.deviations));
   lines.push('');
   lines.push('-'.repeat(64));
-  lines.push(`Report No.: ${reportData.reportNo}`);
+  lines.push(`Report No.: ${reportData.reportNo}  |  ${REPORT_CC_LINE}`);
   lines.push(IQAF_BASIS_STATEMENT);
   lines.push(REPORT_CONFIDENTIALITY_NOTICE);
 
@@ -383,8 +384,12 @@ export function buildEmailHtml({
                     <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#0f172a;">${escapeHtml(reportData.inspectedBy)}</td>
                   </tr>
                   <tr>
-                    <td style="padding:8px 12px;background:#f8fafc;font-weight:600;color:#475569;">Basis Form</td>
-                    <td style="padding:8px 12px;color:#0f172a;font-family:monospace;">${escapeHtml(reportData.documentationNo)} (Rev. ${escapeHtml(reportData.revisionNo)})</td>
+                    <td style="padding:8px 12px;background:#f8fafc;border-bottom:1px solid #e2e8f0;font-weight:600;color:#475569;">Basis Form</td>
+                    <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;color:#0f172a;font-family:monospace;">${escapeHtml(reportData.documentationNo)} (Rev. ${escapeHtml(reportData.revisionNo)})</td>
+                  </tr>
+                  <tr>
+                    <td style="padding:8px 12px;background:#f8fafc;font-weight:600;color:#475569;">CC</td>
+                    <td style="padding:8px 12px;color:#0f172a;font-family:monospace;font-weight:700;">JHT/ECC</td>
                   </tr>
                 </table>
 
@@ -436,7 +441,7 @@ export function buildEmailHtml({
             <tr>
               <td style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:14px 24px;font-size:11px;color:#64748b;line-height:1.5;">
                 <div style="font-family:monospace;font-weight:700;color:#334155;">
-                  Report No.: ${escapeHtml(reportData.reportNo)}
+                  Report No.: ${escapeHtml(reportData.reportNo)} · ${escapeHtml(REPORT_CC_LINE)}
                 </div>
                 <div>${escapeHtml(IQAF_BASIS_STATEMENT)}</div>
                 <div style="margin-top:4px;font-style:italic;color:#64748b;">

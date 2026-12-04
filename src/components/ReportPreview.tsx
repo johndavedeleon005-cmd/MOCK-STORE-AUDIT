@@ -9,12 +9,14 @@ import {
   Loader2,
   Mail,
   Printer,
+  QrCode,
 } from 'lucide-react';
 import {
   ALL_CHECKLIST_ITEMS,
   CHECKLIST_SECTIONS,
   HOW_TO_FILL_INSTRUCTION,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   SECTION_RANGE_LABEL,
   TOTAL_SECTIONS_COUNT,
@@ -29,13 +31,16 @@ import type {
 } from '../types/inspection';
 import { formatTakenTimestamp } from '../utils/imageUtils';
 import { collectIndexedPhotos } from '../utils/pdfExporter';
+import { buildPublicReportUrl } from '../utils/qrCodeGenerator';
 import { BlankSheetMenuButton } from './BlankSheetMenuButton';
 import { JiangNanLogo } from './JiangNanLogo';
+import { QrCodeSvg } from './QrCodeSvg';
 
 interface ReportPreviewProps {
   report: InspectionReport;
   exportOptions: PdfExportOptions;
   onChangeExportOptions: (next: PdfExportOptions) => void;
+  onOpenQrModal?: () => void;
   onEmailReport: () => void;
   onExportPdf: () => Promise<void>;
   onExportExcel: () => Promise<void>;
@@ -54,6 +59,7 @@ export function ReportPreview({
   report,
   exportOptions,
   onChangeExportOptions,
+  onOpenQrModal,
   onEmailReport,
   onExportPdf,
   onExportExcel,
@@ -165,6 +171,11 @@ export function ReportPreview({
     };
   }, [report.responses]);
 
+  const publicReportUrl = useMemo(
+    () => buildPublicReportUrl({ reportId: report.id }),
+    [report.id]
+  );
+
   const handlePrint = () => {
     setPrintHint(false);
     try {
@@ -205,6 +216,17 @@ export function ReportPreview({
               onDownloadBlankExcel={onDownloadBlankExcel}
               onDownloadBlankDocx={onDownloadBlankDocx}
             />
+            {onOpenQrModal && (
+              <button
+                type="button"
+                onClick={onOpenQrModal}
+                title="View QR Code for Public Read-Only Online Report & Graphs"
+                className="inline-flex items-center gap-1.5 px-3.5 h-9 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap"
+              >
+                <QrCode className="w-3.5 h-3.5 text-red-700" />
+                QR Code
+              </button>
+            )}
             <button
               type="button"
               onClick={handlePrint}
@@ -712,6 +734,7 @@ export function ReportPreview({
 
           <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-900">
             <span className="font-bold">Quality Assurance Department</span>
+            <span className="font-bold">{REPORT_CC_LINE}</span>
             <span>
               Basis Form #: {report.meta.documentationNo || 'IQAF-005'}
               <span className="inline-block w-4" />
@@ -719,18 +742,29 @@ export function ReportPreview({
             </span>
           </div>
 
-          <div className="mt-3 pt-2 border-t border-zinc-300 space-y-1 text-[10px] text-zinc-700">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="font-mono font-bold text-zinc-900 tabular-nums">
-                Report No.: {reportNo}
-              </span>
-              <span>
-                Basis: {report.meta.documentationNo || 'IQAF-005'} Store
-                Inspection Checklist
-              </span>
+          <div className="mt-3 pt-2 border-t border-zinc-300 flex flex-wrap items-center justify-between gap-3 text-[10px] text-zinc-700">
+            <div className="space-y-1 flex-1 min-w-[220px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono font-bold text-zinc-900 tabular-nums">
+                  Report No.: {reportNo} · {REPORT_CC_LINE}
+                </span>
+                <span>
+                  Basis: {report.meta.documentationNo || 'IQAF-005'} Store
+                  Inspection Checklist
+                </span>
+              </div>
+              <div className="text-[9px] italic text-zinc-500">
+                {REPORT_CONFIDENTIALITY_NOTICE}
+              </div>
             </div>
-            <div className="text-[9px] italic text-zinc-500">
-              {REPORT_CONFIDENTIALITY_NOTICE}
+            <div className="flex items-center gap-2 border border-zinc-300 rounded px-2 py-1 bg-white shrink-0">
+              <QrCodeSvg value={publicReportUrl} size={46} marginModules={1} />
+              <div className="text-[9px] leading-tight text-zinc-700 max-w-[125px]">
+                <div className="font-bold text-zinc-900">
+                  Online Report View
+                </div>
+                <div>Scan for read-only online report</div>
+              </div>
             </div>
           </div>
         </div>
@@ -1119,6 +1153,7 @@ export function ReportPreview({
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-900">
               <span className="font-bold">Quality Assurance Department</span>
+              <span className="font-bold">{REPORT_CC_LINE}</span>
               <span>
                 Basis Form #: {report.meta.documentationNo || 'IQAF-005'}
                 <span className="inline-block w-4" />
@@ -1126,18 +1161,29 @@ export function ReportPreview({
               </span>
             </div>
 
-            <div className="mt-3 pt-2 border-t border-zinc-300 space-y-1 text-[10px] text-zinc-700">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono font-bold text-zinc-900 tabular-nums">
-                  Report No.: {reportNo}
-                </span>
-                <span>
-                  Basis: {report.meta.documentationNo || 'IQAF-005'} Store
-                  Inspection Checklist
-                </span>
+            <div className="mt-3 pt-2 border-t border-zinc-300 flex flex-wrap items-center justify-between gap-3 text-[10px] text-zinc-700">
+              <div className="space-y-1 flex-1 min-w-[220px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-zinc-900 tabular-nums">
+                    Report No.: {reportNo} · {REPORT_CC_LINE}
+                  </span>
+                  <span>
+                    Basis: {report.meta.documentationNo || 'IQAF-005'} Store
+                    Inspection Checklist
+                  </span>
+                </div>
+                <div className="text-[9px] italic text-zinc-500">
+                  {REPORT_CONFIDENTIALITY_NOTICE}
+                </div>
               </div>
-              <div className="text-[9px] italic text-zinc-500">
-                {REPORT_CONFIDENTIALITY_NOTICE}
+              <div className="flex items-center gap-2 border border-zinc-300 rounded px-2 py-1 bg-white shrink-0">
+                <QrCodeSvg value={publicReportUrl} size={46} marginModules={1} />
+                <div className="text-[9px] leading-tight text-zinc-700 max-w-[125px]">
+                  <div className="font-bold text-zinc-900">
+                    Online Report View
+                  </div>
+                  <div>Scan for read-only online report</div>
+                </div>
               </div>
             </div>
           </div>
@@ -1387,6 +1433,7 @@ export function ReportPreview({
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-900">
               <span className="font-bold">Quality Assurance Department</span>
+              <span className="font-bold">{REPORT_CC_LINE}</span>
               <span>
                 Basis Form #: {report.meta.documentationNo || 'IQAF-005'}
                 <span className="inline-block w-4" />
@@ -1394,18 +1441,29 @@ export function ReportPreview({
               </span>
             </div>
 
-            <div className="mt-3 pt-2 border-t border-zinc-300 space-y-1 text-[10px] text-zinc-700">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono font-bold text-zinc-900 tabular-nums">
-                  Report No.: {reportNo}
-                </span>
-                <span>
-                  Basis: {report.meta.documentationNo || 'IQAF-005'} Store
-                  Inspection Checklist
-                </span>
+            <div className="mt-3 pt-2 border-t border-zinc-300 flex flex-wrap items-center justify-between gap-3 text-[10px] text-zinc-700">
+              <div className="space-y-1 flex-1 min-w-[220px]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono font-bold text-zinc-900 tabular-nums">
+                    Report No.: {reportNo} · {REPORT_CC_LINE}
+                  </span>
+                  <span>
+                    Basis: {report.meta.documentationNo || 'IQAF-005'} Store
+                    Inspection Checklist
+                  </span>
+                </div>
+                <div className="text-[9px] italic text-zinc-500">
+                  {REPORT_CONFIDENTIALITY_NOTICE}
+                </div>
               </div>
-              <div className="text-[9px] italic text-zinc-500">
-                {REPORT_CONFIDENTIALITY_NOTICE}
+              <div className="flex items-center gap-2 border border-zinc-300 rounded px-2 py-1 bg-white shrink-0">
+                <QrCodeSvg value={publicReportUrl} size={46} marginModules={1} />
+                <div className="text-[9px] leading-tight text-zinc-700 max-w-[125px]">
+                  <div className="font-bold text-zinc-900">
+                    Online Report View
+                  </div>
+                  <div>Scan for read-only online report</div>
+                </div>
               </div>
             </div>
           </div>

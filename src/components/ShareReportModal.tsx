@@ -3,16 +3,19 @@ import type { User } from 'firebase/auth';
 import {
   Check,
   Copy,
+  Download,
+  Globe,
   Link2,
   Link2Off,
   Loader2,
+  QrCode,
   ShieldCheck,
   Trash2,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
-import { formatReportNo } from '../data/checklistData';
+import { REPORT_CC_LINE, formatReportNo } from '../data/checklistData';
 import {
   type CloudReportSummary,
   buildShareUrl,
@@ -22,6 +25,11 @@ import {
   revokeShareLinkOnline,
   updateReportCollaboratorsOnline,
 } from '../utils/cloudReports';
+import {
+  buildPublicReportUrl,
+  generateQrCodeDataUrl,
+} from '../utils/qrCodeGenerator';
+import { QrCodeSvg } from './QrCodeSvg';
 
 interface ShareReportModalProps {
   user: User;
@@ -55,7 +63,7 @@ export function ShareReportModal({
   );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [copiedTarget, setCopiedTarget] = useState<'share' | 'direct' | null>(null);
+  const [copiedTarget, setCopiedTarget] = useState<'share' | 'direct' | 'public' | null>(null);
 
   // Keep modal synchronized with live Firestore updates
   useEffect(() => {
@@ -88,8 +96,12 @@ export function ShareReportModal({
     ? buildShareUrl({ shareId: activeShareLinkId })
     : '';
   const directReportUrl = buildShareUrl({ reportId: reportSummary.id });
+  const publicQrUrl = buildPublicReportUrl({
+    reportId: reportSummary.id,
+    shareId: activeShareLinkId,
+  });
 
-  const copyText = async (text: string, target: 'share' | 'direct') => {
+  const copyText = async (text: string, target: 'share' | 'direct' | 'public') => {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedTarget(target);
@@ -99,6 +111,18 @@ export function ShareReportModal({
     } catch {
       setErrorMsg('Could not copy automatically — please select and copy the URL.');
     }
+  };
+
+  const handleDownloadQrPng = () => {
+    const dataUrl = generateQrCodeDataUrl(publicQrUrl, 640, 4);
+    if (!dataUrl) return;
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    const safeReportNo = reportNo.replace(/[^a-zA-Z0-9_-]/g, '-');
+    link.download = `${safeReportNo}-Public-QR.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
   };
 
   const handleAddCollaborator = async (e: React.FormEvent) => {
@@ -297,6 +321,69 @@ export function ShareReportModal({
               {errorMsg}
             </div>
           )}
+
+          {/* Section 0: Public Read-Only QR Code & Link (Includes Graphs) */}
+          <section className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900">
+                <QrCode className="w-4 h-4 text-red-700" />
+                <span>Public Read-Only Report &amp; Graphs QR Code</span>
+              </div>
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded">
+                <Globe className="w-3 h-3" />
+                Public · Read-Only
+              </span>
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-center gap-4">
+              <div className="p-2 bg-white border border-slate-300 rounded-lg shrink-0">
+                <QrCodeSvg value={publicQrUrl} size={112} marginModules={2} />
+              </div>
+              <div className="space-y-2 flex-1 min-w-0 text-xs">
+                <p className="text-slate-600 leading-relaxed">
+                  Anyone who scans this QR code can view a read-only online copy
+                  of <strong>{reportNo}</strong> ({REPORT_CC_LINE}), including
+                  its Yes/No Compliance Pie Chart, 10-Inspection Store Trend
+                  Graph, and Section Breakdown without signing in.
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={publicQrUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                    className="flex-1 h-8 px-2.5 text-[11px] font-mono bg-white border border-slate-300 rounded-md text-slate-700"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => copyText(publicQrUrl, 'public')}
+                    className="inline-flex items-center gap-1 px-2.5 h-8 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-md transition-colors whitespace-nowrap shrink-0"
+                  >
+                    {copiedTarget === 'public' ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Copy
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadQrPng}
+                    className="inline-flex items-center gap-1 px-2.5 h-8 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+                    title="Download QR code PNG"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    PNG
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
 
           {/* Section 1: Invite Collaborators by Email */}
           <section className="space-y-3">

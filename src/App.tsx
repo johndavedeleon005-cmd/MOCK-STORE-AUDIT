@@ -24,6 +24,7 @@ import {
   LogOut,
   Mail,
   Menu,
+  QrCode,
   Radio,
   RefreshCw,
   Save,
@@ -41,6 +42,7 @@ import {
   FACILITY_BRANCHES,
   HOW_TO_FILL_INSTRUCTION,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   SECTION_RANGE_LABEL,
   STORE_BRANCHES,
@@ -91,6 +93,7 @@ import {
   deleteReportOnline,
   deleteSinglePhotoOnline,
   duplicateReportOnline,
+  getShareLinkPreviewOnline,
   leaveSharedReportOnline,
   loadAllUserPhotosOnline,
   loadChecklistHistoryOnline,
@@ -175,6 +178,8 @@ import {
   PinConfirmationModal,
   type PinConfirmationRequest,
 } from './components/PinConfirmationModal';
+import { PublicOnlineReportView } from './components/PublicOnlineReportView';
+import { PublicQrCodeModal } from './components/PublicQrCodeModal';
 import { ReportPreview } from './components/ReportPreview';
 import {
   type MergedReportSelectionItem,
@@ -291,6 +296,26 @@ export default function App() {
     const params = new URLSearchParams(window.location.search);
     return params.get('report');
   });
+  const [pendingPublicReportId, setPendingPublicReportId] = useState<
+    string | null
+  >(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('public');
+  });
+  const [isPublicViewOpen, setIsPublicViewOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return Boolean(params.get('public'));
+  });
+  const [isLoadingPublicReport, setIsLoadingPublicReport] = useState<boolean>(
+    () => {
+      if (typeof window === 'undefined') return false;
+      const params = new URLSearchParams(window.location.search);
+      return Boolean(params.get('public'));
+    }
+  );
+  const [isQrModalOpen, setIsQrModalOpen] = useState<boolean>(false);
   const [isClaimingShareLink, setIsClaimingShareLink] = useState(false);
   const [loadingCloudReports, setLoadingCloudReports] = useState(false);
   const [cloudPhotos, setCloudPhotos] = useState<StoredPhotoRecord[]>([]);
@@ -558,9 +583,14 @@ export default function App() {
   const clearUrlShareParams = () => {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
-    if (url.searchParams.has('share') || url.searchParams.has('report')) {
+    if (
+      url.searchParams.has('share') ||
+      url.searchParams.has('report') ||
+      url.searchParams.has('public')
+    ) {
       url.searchParams.delete('share');
       url.searchParams.delete('report');
+      url.searchParams.delete('public');
       window.history.replaceState({}, '', url.toString());
     }
   };
@@ -818,20 +848,119 @@ export default function App() {
     };
   }, [authReady, effectiveUid, user?.email]);
 
-  // Handle incoming ?share=<token> or ?report=<id> links
+  // Handle incoming ?public=<id>, ?share=<token>, or ?report=<id> links
   useEffect(() => {
     if (!authReady) return;
-    if (!pendingShareLinkToken && !pendingDirectReportId) return;
+    if (
+      !pendingPublicReportId &&
+      !pendingShareLinkToken &&
+      !pendingDirectReportId
+    ) {
+      return;
+    }
 
     let cancelled = false;
 
     const processIncomingLink = async () => {
+      // 1. Public Read-Only QR Code link (?public=<reportId>) — available to everyone with zero sign-in
+      if (pendingPublicReportId) {
+        setIsLoadingPublicReport(true);
+        setIsPublicViewOpen(true);
+        try {
+          let targetReportId = pendingPublicReportId;
+          if (pendingShareLinkToken) {
+            const preview = await getShareLinkPreviewOnline(
+              pendingShareLinkToken
+            );
+            if (preview && preview.active && preview.reportId) {
+              targetReportId = preview.reportId;
+            }
+          }
+          const loaded = await loadReportWithPhotosOnline(
+            effectiveUid,
+            targetReportId,
+            user?.email
+          );
+          if (cancelled) return;
+          if (loaded) {
+            lastHistorySnapshotRef.current.set(
+              sanitizeId(loaded.report.id, 'insp'),
+              loaded.report
+            );
+            setReport(loaded.report);
+            setActiveCollaboration({
+              ...loaded.collaboration,
+              accessRole: 'viewer',
+            });
+            setHasUnsavedCloudChanges(false);
+            setLastSyncedAt(
+              loaded.report.updatedAt || new Date().toISOString()
+            );
+            setRemoteUpdateNotice(null);
+            resetDirtyTracker();
+          } else {
+            const localMatch = localReports.find(
+              (r) => r.id === targetReportId
+            );
+            if (localMatch) {
+              setReport(localMatch);
+            } else if (report.id !== targetReportId) {
+              showToast('Public online report could not be found');
+            }
+          }
+        } catch {
+          showToast('Could not load the public online report');
+        } finally {
+          if (!cancelled) {
+            setIsLoadingPublicReport(false);
+            setPendingPublicReportId(null);
+            setPendingShareLinkToken(null);
+          }
+        }
+        return;
+      }
+
       if (pendingShareLinkToken) {
-        if (!user) return;
-        if (!user.email) {
-          showToast('Verified Google email required to open share links');
-          setPendingShareLinkToken(null);
-          clearUrlShareParams();
+        // When recipient is not signed in with Google, open in Public Read-Only Online View with graphs
+        if (!user || !user.email) {
+          setIsLoadingPublicReport(true);
+          setIsPublicViewOpen(true);
+          try {
+            const preview = await getShareLinkPreviewOnline(
+              pendingShareLinkToken
+            );
+            if (cancelled) return;
+            if (preview && preview.active && preview.reportId) {
+              const loaded = await loadReportWithPhotosOnline(
+                effectiveUid,
+                preview.reportId,
+                null
+              );
+              if (cancelled) return;
+              if (loaded) {
+                setReport(loaded.report);
+                setActiveCollaboration({
+                  ...loaded.collaboration,
+                  accessRole: 'viewer',
+                });
+                setHasUnsavedCloudChanges(false);
+                setLastSyncedAt(
+                  loaded.report.updatedAt || new Date().toISOString()
+                );
+                setRemoteUpdateNotice(null);
+                resetDirtyTracker();
+              }
+            } else {
+              showToast('Shared link is invalid or has been revoked');
+            }
+          } catch {
+            showToast('Could not open shared report link');
+          } finally {
+            if (!cancelled) {
+              setIsLoadingPublicReport(false);
+              setPendingShareLinkToken(null);
+            }
+          }
           return;
         }
         setIsClaimingShareLink(true);
@@ -901,7 +1030,11 @@ export default function App() {
             setLastSyncedAt(loaded.report.updatedAt || new Date().toISOString());
             setRemoteUpdateNotice(null);
             resetDirtyTracker();
-            setViewMode('form');
+            if (!isPinUnlocked) {
+              setIsPublicViewOpen(true);
+            } else {
+              setViewMode('form');
+            }
             showToast('Opened shared report');
           } else {
             showToast('Report not found or access not granted');
@@ -924,7 +1057,17 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, user, effectiveUid, pendingShareLinkToken, pendingDirectReportId]);
+  }, [
+    authReady,
+    user,
+    effectiveUid,
+    pendingPublicReportId,
+    pendingShareLinkToken,
+    pendingDirectReportId,
+    isPinUnlocked,
+    localReports,
+    report.id,
+  ]);
 
   const flashRemoteEditedItems = useCallback(
     (itemNumbers: number[], editorName: string, color = '#059669') => {
@@ -4995,6 +5138,68 @@ export default function App() {
       </div>
     ) : null;
 
+  // Public Read-Only Online Report View (accessible via QR code without PIN or login)
+  if (isPublicViewOpen) {
+    return (
+      <>
+        {isLoadingPublicReport ? (
+          <div className="min-h-screen bg-slate-100 flex flex-col items-center justify-center p-6 text-center space-y-3">
+            <Loader2 className="w-8 h-8 animate-spin text-red-700" />
+            <div className="text-sm font-bold text-slate-900">
+              Loading Public Read-Only Online Inspection Report &amp; Graphs…
+            </div>
+            <p className="text-xs text-slate-500">
+              Fetching live compliance data, photo proofs, and store trend
+              analytics
+            </p>
+          </div>
+        ) : (
+          <PublicOnlineReportView
+            report={report}
+            branchHistoryReports={[...cloudReports, ...sharedReports]}
+            isExportingPdf={isExporting}
+            onExportPdf={handleExportPdf}
+            onOpenQrModal={() => setIsQrModalOpen(true)}
+            onInspectPhoto={(itemNumber, itemText, photo) =>
+              setLightboxState({
+                kind: 'current',
+                itemNumber,
+                itemText,
+                photoId: photo.id,
+              })
+            }
+            onExitPublicView={() => {
+              setIsPublicViewOpen(false);
+              clearUrlShareParams();
+            }}
+          />
+        )}
+
+        {lightboxState && activeLightboxInfo && (
+          <PhotoLightbox
+            photo={activeLightboxInfo.photo}
+            itemNumber={activeLightboxInfo.itemNumber}
+            itemText={activeLightboxInfo.itemText}
+            readOnlyCaption={true}
+            onClose={() => setLightboxState(null)}
+          />
+        )}
+
+        {isQrModalOpen && (
+          <PublicQrCodeModal
+            report={report}
+            isSyncingOnline={isSavingOnline || isAutoSaving}
+            onSyncOnlineNow={handleSaveCurrentReport}
+            onOpenPublicViewHere={() => setIsPublicViewOpen(true)}
+            onClose={() => setIsQrModalOpen(false)}
+          />
+        )}
+
+        {bottomRightToastStack}
+      </>
+    );
+  }
+
   if (!isPinUnlocked) {
     return (
       <>
@@ -5201,6 +5406,15 @@ export default function App() {
               }
             }}
           />
+          <button
+            type="button"
+            onClick={() => setIsQrModalOpen(true)}
+            title="Public Read-Only Online Report & Graphs QR Code"
+            className="inline-flex items-center gap-1.5 px-3 h-9 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
+          >
+            <QrCode className="w-3.5 h-3.5 text-red-700" />
+            <span className="hidden sm:inline">QR Code</span>
+          </button>
           <button
             type="button"
             onClick={handleExportPdf}
@@ -5596,6 +5810,7 @@ export default function App() {
                 setViewMode('photos');
                 window.scrollTo({ top: 0, behavior: 'smooth' });
               }}
+              onOpenQrModal={() => setIsQrModalOpen(true)}
               onExportPdf={handleExportPdf}
               onExportExcel={handleExportExcel}
               onExportDocx={handleExportDocx}
@@ -5636,6 +5851,7 @@ export default function App() {
               report={report}
               exportOptions={exportOptions}
               onChangeExportOptions={setExportOptions}
+              onOpenQrModal={() => setIsQrModalOpen(true)}
               onExportPdf={handleExportPdf}
               onExportExcel={handleExportExcel}
               onExportDocx={handleExportDocx}
@@ -6064,9 +6280,10 @@ export default function App() {
                   <p className="text-xs text-slate-600 italic leading-relaxed">
                     {HOW_TO_FILL_INSTRUCTION}
                   </p>
-                  <p className="text-[11px] font-medium text-slate-700">
-                    {IQAF_BASIS_STATEMENT}
-                  </p>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-slate-700">
+                    <span>{IQAF_BASIS_STATEMENT}</span>
+                    <span className="font-mono font-bold text-slate-900">{REPORT_CC_LINE}</span>
+                  </div>
                 </div>
               </section>
 
@@ -6614,6 +6831,14 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setIsQrModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 h-10 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
+                  >
+                    <QrCode className="w-4 h-4 text-emerald-400" />
+                    Public QR &amp; Graphs
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setEmailReportTarget(report)}
                     className="inline-flex items-center gap-1.5 px-4 h-10 text-xs font-semibold text-white bg-slate-700 hover:bg-slate-600 rounded-lg transition-colors whitespace-nowrap"
                   >
@@ -6666,7 +6891,7 @@ export default function App() {
               <footer className="pt-2.5 border-t border-slate-200 space-y-1 text-[11px] text-slate-500">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                   <span className="font-mono font-semibold text-slate-700 tabular-nums">
-                    Report No.: {currentReportNo}
+                    Report No.: {currentReportNo} · {REPORT_CC_LINE}
                   </span>
                   <span>{IQAF_BASIS_STATEMENT}</span>
                 </div>
@@ -6724,7 +6949,7 @@ export default function App() {
         />
       )}
 
-      {/* Email Compliance Report Modal (Email-Only AI Deviation Suggestions) */}
+      {/* Email Compliance Report Modal */}
       {emailReportTarget && (
         <EmailReportModal
           report={emailReportTarget}
@@ -6734,6 +6959,17 @@ export default function App() {
               `Compliance report emailed to ${count} ${count === 1 ? 'recipient' : 'recipients'}`
             )
           }
+        />
+      )}
+
+      {/* Public Read-Only Online Report & Graphs QR Code Modal */}
+      {isQrModalOpen && (
+        <PublicQrCodeModal
+          report={report}
+          isSyncingOnline={isSavingOnline || isAutoSaving}
+          onSyncOnlineNow={handleSaveCurrentReport}
+          onOpenPublicViewHere={() => setIsPublicViewOpen(true)}
+          onClose={() => setIsQrModalOpen(false)}
         />
       )}
 

@@ -6,6 +6,7 @@ import {
   FORM_REVISION_NO,
   HOW_TO_FILL_INSTRUCTION,
   IQAF_BASIS_STATEMENT,
+  REPORT_CC_LINE,
   REPORT_CONFIDENTIALITY_NOTICE,
   SECTION_RANGE_LABEL,
   TOTAL_ITEMS_COUNT,
@@ -290,7 +291,7 @@ export async function exportInspectionToExcel(
   summaryAoa.push([]);
   summaryAoa.push([
     `Report No.: ${reportNo}`,
-    '',
+    REPORT_CC_LINE,
     '',
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
@@ -417,7 +418,7 @@ export async function exportInspectionToExcel(
       'Date / Time:',
       [displayDate, displayTime].filter(Boolean).join(' · '),
     ],
-    ['Inspected By:', report.meta.inspectedBy || ''],
+    ['Inspected By:', report.meta.inspectedBy || '', '', 'CC:', 'JHT/ECC'],
     [],
     [
       'Item No.',
@@ -459,7 +460,7 @@ export async function exportInspectionToExcel(
   checklistAoa.push([]);
   checklistAoa.push([
     `Report No.: ${reportNo}`,
-    '',
+    REPORT_CC_LINE,
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
   ]);
@@ -495,7 +496,7 @@ export async function exportInspectionToExcel(
     ['DEVIATIONS & CORRECTIVE ACTION (CAPA) REGISTER'],
     [IQAF_BASIS_STATEMENT],
     [
-      `Report No.: ${reportNo}  |  Store: ${report.meta.storeLocation || 'N/A'}  |  Date: ${displayDate || 'N/A'}`,
+      `Report No.: ${reportNo}  |  ${REPORT_CC_LINE}  |  Store: ${report.meta.storeLocation || 'N/A'}  |  Date: ${displayDate || 'N/A'}`,
     ],
     [],
     [
@@ -551,7 +552,7 @@ export async function exportInspectionToExcel(
   capaAoa.push([]);
   capaAoa.push([
     `Report No.: ${reportNo}`,
-    '',
+    REPORT_CC_LINE,
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
   ]);
@@ -586,7 +587,7 @@ export async function exportInspectionToExcel(
     ['PHOTO PROOF & EVIDENCE AUDIT LOG'],
     [IQAF_BASIS_STATEMENT],
     [
-      `Report No.: ${reportNo}  |  Total Photo Proofs: ${indexedPhotos.length}`,
+      `Report No.: ${reportNo}  |  ${REPORT_CC_LINE}  |  Total Photo Proofs: ${indexedPhotos.length}`,
     ],
     [],
     [
@@ -656,7 +657,7 @@ export async function exportInspectionToExcel(
   photosAoa.push([]);
   photosAoa.push([
     `Report No.: ${reportNo}`,
-    '',
+    REPORT_CC_LINE,
     '',
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
@@ -795,7 +796,7 @@ export async function exportBlankChecklistExcel(): Promise<void> {
   checklistAoa.push([]);
   checklistAoa.push([
     'Report No.:',
-    '',
+    REPORT_CC_LINE,
     '',
     `Basis: ${docNo} Store Inspection Checklist (Rev. ${revNo})`,
   ]);
