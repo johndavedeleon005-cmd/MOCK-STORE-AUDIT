@@ -544,19 +544,3 @@ export async function signOutUser() {
   notifyDriveAuthListeners();
   return signOut(auth);
 }
-
-// Validate Firestore connectivity on app startup
-async function testConnection() {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.includes('the client is offline')
-    ) {
-      console.error('Please check your Firebase configuration.');
-    }
-  }
-}
-
-void testConnection();
