@@ -7,7 +7,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer as createViteServer } from 'vite';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/db/users.ts';
 import {
@@ -1473,28 +1472,36 @@ async function startServer() {
   });
 
   app.post('/api/cloud/reports/:reportId', async (req, res) => {
-    const { reportId } = req.params;
-    if (!isValidEntityId(reportId)) {
-      res.status(400).json({ error: 'Invalid report ID.' });
-      return;
+    try {
+      const { reportId } = req.params;
+      if (!isValidEntityId(reportId)) {
+        res.status(400).json({ ok: false, error: 'Invalid report ID.' });
+        return;
+      }
+
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || typeof body !== 'object') {
+        res.status(400).json({ ok: false, error: 'Invalid request payload.' });
+        return;
+      }
+
+      const result = applyAuthoritativeReportUpsert(reportId, body);
+      await awaitBounded([result.sqlPromise], 4000);
+
+      res.json({
+        ok: true,
+        id: reportId,
+        syncVersion: result.syncVersion,
+        updatedAt: result.updatedAt,
+        data: result.merged,
+      });
+    } catch (err) {
+      console.error('[CloudAPI] POST /api/cloud/reports/:reportId failed:', err);
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to save report online.',
+      });
     }
-
-    const body = req.body as Record<string, unknown> | undefined;
-    if (!body || typeof body !== 'object') {
-      res.status(400).json({ error: 'Invalid request payload.' });
-      return;
-    }
-
-    const result = applyAuthoritativeReportUpsert(reportId, body);
-    await awaitBounded([result.sqlPromise], 4000);
-
-    res.json({
-      ok: true,
-      id: reportId,
-      syncVersion: result.syncVersion,
-      updatedAt: result.updatedAt,
-      data: result.merged,
-    });
   });
 
   app.delete('/api/cloud/reports/:reportId', (req, res) => {
@@ -1541,136 +1548,186 @@ async function startServer() {
   });
 
   app.post('/api/cloud/reports/:reportId/photos', async (req, res) => {
-    const { reportId } = req.params;
-    if (!isValidEntityId(reportId)) {
-      res.status(400).json({ error: 'Invalid report ID.' });
-      return;
-    }
+    try {
+      const { reportId } = req.params;
+      if (!isValidEntityId(reportId)) {
+        res.status(400).json({ ok: false, error: 'Invalid report ID.' });
+        return;
+      }
 
-    const body = req.body as Record<string, unknown> | undefined;
-    if (!body || !Array.isArray(body.photos)) {
-      res.status(400).json({ error: 'Expected photos array.' });
-      return;
-    }
+      const body = req.body as Record<string, unknown> | undefined;
+      if (!body || !Array.isArray(body.photos)) {
+        res.status(400).json({ ok: false, error: 'Expected photos array.' });
+        return;
+      }
 
-    if (!Object.prototype.hasOwnProperty.call(cloudStore.photos, reportId)) {
-      cloudStore.photos[reportId] = {};
-    }
-    const reportPhotos = cloudStore.photos[reportId];
-    const nowIso = new Date().toISOString();
-    const addedPhotoIds: string[] = [];
-    const sqlTasks: Promise<unknown>[] = [];
+      if (!Object.prototype.hasOwnProperty.call(cloudStore.photos, reportId)) {
+        cloudStore.photos[reportId] = {};
+      }
+      const reportPhotos = cloudStore.photos[reportId];
+      const nowIso = new Date().toISOString();
+      const addedPhotoIds: string[] = [];
+      const sqlTasks: Promise<unknown>[] = [];
 
-    for (const rawEntry of body.photos.slice(0, 250)) {
-      if (!rawEntry || typeof rawEntry !== 'object') continue;
-      const entry = rawEntry as Record<string, unknown>;
-      const photoId = entry.id;
-      if (!isValidEntityId(photoId)) continue;
+      for (const rawEntry of body.photos.slice(0, 250)) {
+        if (!rawEntry || typeof rawEntry !== 'object') continue;
+        const entry = rawEntry as Record<string, unknown>;
+        const photoId = entry.id;
+        if (!isValidEntityId(photoId)) continue;
 
-      const incoming = sanitizePlainObject(entry.data);
-      const existingPhoto = Object.prototype.hasOwnProperty.call(
-        reportPhotos,
-        photoId
-      )
-        ? reportPhotos[photoId]
-        : null;
+        const incoming = sanitizePlainObject(entry.data);
+        const existingPhoto = Object.prototype.hasOwnProperty.call(
+          reportPhotos,
+          photoId
+        )
+          ? reportPhotos[photoId]
+          : null;
 
-      const nextPhotoRecord: Record<string, unknown> = existingPhoto
-        ? { ...existingPhoto, ...incoming, updatedAt: nowIso }
-        : {
-            ...incoming,
-            createdAt: incoming.createdAt || nowIso,
+        const nextPhotoRecord: Record<string, unknown> = existingPhoto
+          ? { ...existingPhoto, ...incoming, updatedAt: nowIso }
+          : {
+              ...incoming,
+              createdAt: incoming.createdAt || nowIso,
+              updatedAt: nowIso,
+            };
+        reportPhotos[photoId] = nextPhotoRecord;
+
+        // Also store a separate independent copy in cloudStore.vaultPhotos so accidental
+        // checklist deletions never remove the photo from the Photo Vault.
+        const existingVault = Object.prototype.hasOwnProperty.call(
+          cloudStore.vaultPhotos,
+          photoId
+        )
+          ? cloudStore.vaultPhotos[photoId]
+          : null;
+        cloudStore.vaultPhotos[photoId] = existingVault
+          ? {
+              ...existingVault,
+              ...nextPhotoRecord,
+              reportId: nextPhotoRecord.reportId || reportId,
+              updatedAt: nowIso,
+            }
+          : {
+              ...nextPhotoRecord,
+              reportId: nextPhotoRecord.reportId || reportId,
+            };
+
+        addedPhotoIds.push(photoId);
+        sqlTasks.push(
+          runSqlWithRetry(`upsert photo ${photoId}`, () =>
+            sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord)
+          )
+        );
+      }
+
+      if (addedPhotoIds.length > 0) {
+        if (!Object.prototype.hasOwnProperty.call(cloudStore.reports, reportId)) {
+          const meta = sanitizePlainObject(body.reportMeta);
+          const firstPhoto = reportPhotos[addedPhotoIds[0]] ?? {};
+          cloudStore.reports[reportId] = {
+            ownerId:
+              (typeof meta.ownerId === 'string' && meta.ownerId) ||
+              (typeof firstPhoto.ownerId === 'string' && firstPhoto.ownerId) ||
+              'public-inspector',
+            ownerName:
+              (typeof meta.ownerName === 'string' && meta.ownerName) ||
+              (typeof body.editorName === 'string' && body.editorName) ||
+              'Inspector',
+            documentationNo:
+              (typeof meta.documentationNo === 'string' && meta.documentationNo) ||
+              'IQAF-005',
+            revisionNo:
+              (typeof meta.revisionNo === 'string' && meta.revisionNo) || '0',
+            dateOfInspection:
+              (typeof meta.dateOfInspection === 'string' && meta.dateOfInspection) ||
+              (typeof firstPhoto.inspectionDate === 'string' &&
+                firstPhoto.inspectionDate) ||
+              '',
+            storeLocation:
+              (typeof meta.storeLocation === 'string' && meta.storeLocation) ||
+              (typeof firstPhoto.storeLocation === 'string' &&
+                firstPhoto.storeLocation) ||
+              '',
+            reportSequence:
+              typeof meta.reportSequence === 'number' &&
+              Number.isInteger(meta.reportSequence)
+                ? meta.reportSequence
+                : 1,
+            inspectedBy:
+              (typeof meta.inspectedBy === 'string' && meta.inspectedBy) || '',
+            syncVersion: 1,
+            photoIds: [],
+            stats: { answered: 0, yes: 0, no: 0, na: 0, photoCount: 0 },
+            createdAt: nowIso,
             updatedAt: nowIso,
           };
-      reportPhotos[photoId] = nextPhotoRecord;
+        }
 
-      // Also store a separate independent copy in cloudStore.vaultPhotos so accidental
-      // checklist deletions never remove the photo from the Photo Vault.
-      const existingVault = Object.prototype.hasOwnProperty.call(
-        cloudStore.vaultPhotos,
-        photoId
-      )
-        ? cloudStore.vaultPhotos[photoId]
-        : null;
-      cloudStore.vaultPhotos[photoId] = existingVault
-        ? {
-            ...existingVault,
-            ...nextPhotoRecord,
-            reportId: nextPhotoRecord.reportId || reportId,
-            updatedAt: nowIso,
-          }
-        : {
-            ...nextPhotoRecord,
-            reportId: nextPhotoRecord.reportId || reportId,
-          };
+        const rep = cloudStore.reports[reportId];
+        const existingIds = Array.isArray(rep.photoIds)
+          ? (rep.photoIds as unknown[]).filter(isValidEntityId)
+          : [];
+        const nextIds = Array.from(
+          new Set([...existingIds, ...addedPhotoIds])
+        ).slice(0, 250);
+        rep.photoIds = nextIds;
+        const prevStats =
+          rep.stats && typeof rep.stats === 'object'
+            ? (rep.stats as Record<string, unknown>)
+            : {};
+        rep.stats = {
+          ...prevStats,
+          photoCount: Math.max(nextIds.length, Object.keys(reportPhotos).length),
+        };
+        rep.updatedAt = nowIso;
+        sqlTasks.push(
+          runSqlWithRetry(`update report photoIds ${reportId}`, () =>
+            sqlUpsertInspectionReport(reportId, rep)
+          )
+        );
+      }
 
-      addedPhotoIds.push(photoId);
-      sqlTasks.push(
-        runSqlWithRetry(`upsert photo ${photoId}`, () =>
-          sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord)
-        )
-      );
-    }
-
-    if (
-      addedPhotoIds.length > 0 &&
-      Object.prototype.hasOwnProperty.call(cloudStore.reports, reportId)
-    ) {
-      const rep = cloudStore.reports[reportId];
-      const existingIds = Array.isArray(rep.photoIds)
-        ? (rep.photoIds as unknown[]).filter(isValidEntityId)
-        : [];
-      const nextIds = Array.from(
-        new Set([...existingIds, ...addedPhotoIds])
-      ).slice(0, 250);
-      rep.photoIds = nextIds;
-      const prevStats =
-        rep.stats && typeof rep.stats === 'object'
-          ? (rep.stats as Record<string, unknown>)
-          : {};
-      rep.stats = {
-        ...prevStats,
-        photoCount: Math.max(nextIds.length, Object.keys(reportPhotos).length),
-      };
-      rep.updatedAt = nowIso;
-      sqlTasks.push(
-        runSqlWithRetry(`update report photoIds ${reportId}`, () =>
-          sqlUpsertInspectionReport(reportId, rep)
-        )
-      );
-    }
-
-    await awaitBounded(sqlTasks, 4000);
-    schedulePersistCloudStore();
-    const addedPhotosPayload = addedPhotoIds.map((pid) => ({
-      id: pid,
-      data: reportPhotos[pid],
-    }));
-    const reqSessionId =
-      typeof body.sessionId === 'string' ? body.sessionId : '';
-    const reqEditorName =
-      typeof body.editorName === 'string' ? body.editorName : 'Inspector';
-    broadcastWsToRoom(
-      reportId,
-      {
-        type: 'photos:updated',
+      await awaitBounded(sqlTasks, 4000);
+      schedulePersistCloudStore();
+      const addedPhotosPayload = addedPhotoIds.map((pid) => ({
+        id: pid,
+        data: reportPhotos[pid],
+      }));
+      const reqSessionId =
+        typeof body.sessionId === 'string' ? body.sessionId : '';
+      const reqEditorName =
+        typeof body.editorName === 'string' ? body.editorName : 'Inspector';
+      broadcastWsToRoom(
         reportId,
-        action: 'upsert',
-        sessionId: reqSessionId,
-        editorName: reqEditorName,
+        {
+          type: 'photos:updated',
+          reportId,
+          action: 'upsert',
+          sessionId: reqSessionId,
+          editorName: reqEditorName,
+          updatedAt: nowIso,
+          photoIds: Object.keys(reportPhotos),
+          addedPhotos: addedPhotosPayload,
+        },
+        reqSessionId || undefined
+      );
+      broadcastWsAll({
+        type: 'library:photos_updated',
+        reportId,
         updatedAt: nowIso,
-        photoIds: Object.keys(reportPhotos),
-        addedPhotos: addedPhotosPayload,
-      },
-      reqSessionId || undefined
-    );
-    broadcastWsAll({
-      type: 'library:photos_updated',
-      reportId,
-      updatedAt: nowIso,
-    });
-    broadcastCloudEvent({ type: 'photos', reportId, updatedAt: nowIso });
-    res.json({ ok: true, count: addedPhotoIds.length });
+      });
+      broadcastCloudEvent({ type: 'photos', reportId, updatedAt: nowIso });
+      res.json({ ok: true, count: addedPhotoIds.length });
+    } catch (err) {
+      console.error(
+        '[CloudAPI] POST /api/cloud/reports/:reportId/photos failed:',
+        err
+      );
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to upload photo online.',
+      });
+    }
   });
 
   app.delete('/api/cloud/reports/:reportId/photos', async (req, res) => {
@@ -2199,7 +2256,46 @@ async function startServer() {
     }
   });
 
+  // Ensure unmatched /api/* routes and body-parser / Express errors always return clean JSON
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      req: express.Request,
+      res: express.Response,
+      next: express.NextFunction
+    ) => {
+      if (res.headersSent) {
+        next(err);
+        return;
+      }
+      const errObj = err as { status?: number; statusCode?: number; type?: string; message?: string } | null;
+      const status =
+        errObj?.type === 'entity.too.large'
+          ? 413
+          : typeof errObj?.status === 'number'
+            ? errObj.status
+            : typeof errObj?.statusCode === 'number'
+              ? errObj.statusCode
+              : 500;
+      const message =
+        errObj?.type === 'entity.too.large'
+          ? 'Uploaded payload exceeded the server request size limit.'
+          : errObj?.message || 'Unexpected server error.';
+      console.error(`[ServerError] ${req.method} ${req.originalUrl} -> HTTP ${status}:`, message);
+      if (req.originalUrl.startsWith('/api/')) {
+        res.status(status).json({ ok: false, error: message });
+        return;
+      }
+      res.status(status).send(message);
+    }
+  );
+
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

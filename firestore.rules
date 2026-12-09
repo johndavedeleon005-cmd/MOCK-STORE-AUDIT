@@ -2,8 +2,108 @@ rules_version = '2';
 
 service cloud.firestore {
   match /databases/{database}/documents {
+    // Global default-deny catch-all for any undeclared collection or path
     match /{document=**} {
-      allow read, write: if request.auth == null || request.auth != null;
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalList(data, key, maxLen) {
+      return !(key in data) || (data[key] is list && data[key].size() <= maxLen);
+    }
+
+    function isValidReportData(data) {
+      return isOptionalString(data, 'ownerId', 128)
+        && isOptionalString(data, 'ownerName', 160)
+        && isOptionalString(data, 'documentationNo', 40)
+        && isOptionalString(data, 'revisionNo', 20)
+        && isOptionalString(data, 'dateOfInspection', 20)
+        && isOptionalString(data, 'storeLocation', 200)
+        && isOptionalString(data, 'timeOfInspection', 20)
+        && isOptionalString(data, 'timeOfInspectionEnded', 20)
+        && isOptionalString(data, 'inspectedBy', 160)
+        && isOptionalString(data, 'activeShareLinkId', 128)
+        && isOptionalString(data, 'activeShareRole', 10)
+        && isOptionalString(data, 'lastClaimedShareLinkId', 128)
+        && isOptionalString(data, 'lastEditedByUid', 128)
+        && isOptionalString(data, 'lastEditedByName', 160)
+        && isOptionalString(data, 'lastEditedBySessionId', 128)
+        && isOptionalList(data, 'photoIds', 250)
+        && isOptionalList(data, 'sharedWithEmails', 25)
+        && isOptionalList(data, 'editorEmails', 25);
+    }
+
+    function isValidPhotoData(data) {
+      return isOptionalString(data, 'ownerId', 128)
+        && isOptionalString(data, 'uploadedByUid', 128)
+        && isOptionalString(data, 'reportId', 128)
+        && isOptionalString(data, 'sectionCode', 8)
+        && isOptionalString(data, 'sectionTitle', 120)
+        && isOptionalString(data, 'itemText', 400)
+        && isOptionalString(data, 'complied', 10)
+        && isOptionalString(data, 'deviation', 2000)
+        && isOptionalString(data, 'caption', 500)
+        && isOptionalString(data, 'fileName', 200)
+        && isOptionalString(data, 'storeLocation', 200)
+        && isOptionalString(data, 'inspectionDate', 20)
+        && isOptionalString(data, 'dataUrl', 920000)
+        && isOptionalString(data, 'capturedAt', 40)
+        && (!('itemNumber' in data) || (data.itemNumber is int && data.itemNumber >= 1 && data.itemNumber <= 50));
+    }
+
+    function isValidHistoryData(data) {
+      return isOptionalString(data, 'id', 128)
+        && isOptionalString(data, 'reportId', 128)
+        && isOptionalString(data, 'savedAtIso', 40)
+        && isOptionalString(data, 'actorName', 160)
+        && isOptionalString(data, 'actionLabel', 160)
+        && isOptionalString(data, 'changeSummary', 500);
+    }
+
+    function isValidShareLinkData(data) {
+      return isOptionalString(data, 'ownerId', 128)
+        && isOptionalString(data, 'ownerName', 160)
+        && isOptionalString(data, 'reportId', 128)
+        && isOptionalString(data, 'documentationNo', 40)
+        && isOptionalString(data, 'storeLocation', 200)
+        && isOptionalString(data, 'dateOfInspection', 20)
+        && isOptionalString(data, 'role', 10)
+        && (!('active' in data) || data.active is bool);
+    }
+
+    match /reports/{reportId} {
+      allow list: if true;
+      allow get: if isValidId(reportId);
+      allow create, update: if isValidId(reportId) && isValidReportData(request.resource.data);
+      allow delete: if isValidId(reportId);
+
+      match /photos/{photoId} {
+        allow list: if isValidId(reportId);
+        allow get: if isValidId(reportId) && isValidId(photoId);
+        allow create, update: if isValidId(reportId) && isValidId(photoId) && isValidPhotoData(request.resource.data);
+        allow delete: if isValidId(reportId) && isValidId(photoId);
+      }
+
+      match /history/{entryId} {
+        allow list: if isValidId(reportId);
+        allow get: if isValidId(reportId) && isValidId(entryId);
+        allow create, update: if isValidId(reportId) && isValidId(entryId) && isValidHistoryData(request.resource.data);
+        allow delete: if isValidId(reportId) && isValidId(entryId);
+      }
+    }
+
+    match /shareLinks/{shareId} {
+      allow list: if true;
+      allow get: if isValidId(shareId);
+      allow create, update: if isValidId(shareId) && isValidShareLinkData(request.resource.data);
+      allow delete: if isValidId(shareId);
     }
   }
 }

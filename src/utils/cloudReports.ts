@@ -110,13 +110,43 @@ const ensuredReportIds = new Map<string, string>();
 
 // Session circuit-breaker when Firestore is not provisioned, unreachable, or Spark quota is exhausted
 let firestoreQuotaExhausted = !isFirestoreEnabled;
+// Session circuit-breaker when deployed on a static host (e.g., GitHub Pages / nginx)
+// where Express `/api/cloud/*` routes do not exist and return HTTP 405/404 or HTML.
+let serverCloudApiUnavailable = false;
 const serverCloudListeners = new Set<() => void>();
+
+function markServerCloudApiUnavailable(): void {
+  if (serverCloudApiUnavailable) return;
+  serverCloudApiUnavailable = true;
+  if (activeEventSource) {
+    try {
+      activeEventSource.close();
+    } catch {
+      // ignore
+    }
+    activeEventSource = null;
+  }
+  realtimeSync.disable();
+  console.info(
+    '[CloudSync] Static host detected (/api/cloud unavailable) — using Firebase Firestore directly for cloud sync.'
+  );
+}
+
+function isStaticHostApiResponse(res: Response): boolean {
+  if (res.status === 405 || res.status === 404) return true;
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  return contentType.includes('text/html');
+}
 
 export const CLIENT_SESSION_ID = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
 let activeEventSource: EventSource | null = null;
 function ensureServerCloudEventStream(): void {
-  if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
+  if (
+    typeof window === 'undefined' ||
+    typeof EventSource === 'undefined' ||
+    serverCloudApiUnavailable
+  ) {
     return;
   }
   if (activeEventSource) return;
@@ -139,8 +169,9 @@ function ensureServerCloudEventStream(): void {
         // ignore
       }
       activeEventSource = null;
+      if (serverCloudApiUnavailable) return;
       window.setTimeout(() => {
-        if (serverCloudListeners.size > 0) {
+        if (!serverCloudApiUnavailable && serverCloudListeners.size > 0) {
           ensureServerCloudEventStream();
         }
       }, 4000);
@@ -205,8 +236,13 @@ function notifyServerCloudListeners(): void {
 async function serverFetchAllReports(): Promise<
   Array<{ id: string; data: Record<string, unknown> }>
 > {
+  if (serverCloudApiUnavailable) return [];
   try {
     const res = await fetch('/api/cloud/reports');
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return [];
+    }
     if (!res.ok) return [];
     const json = (await res.json()) as {
       reports?: Array<{ id: string; data: Record<string, unknown> }>;
@@ -223,10 +259,17 @@ async function serverFetchSingleReport(reportId: string): Promise<{
   data: Record<string, unknown> | null;
   photos: Array<{ id: string; data: Record<string, unknown> }>;
 }> {
+  if (serverCloudApiUnavailable) {
+    return { exists: false, id: reportId, data: null, photos: [] };
+  }
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(reportId)}`
     );
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return { exists: false, id: reportId, data: null, photos: [] };
+    }
     if (!res.ok) {
       return { exists: false, id: reportId, data: null, photos: [] };
     }
@@ -295,7 +338,12 @@ async function fetchWithTimeout(
   const controller = new AbortController();
   const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    return await fetch(url, {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      ...init,
+      signal: controller.signal,
+    });
   } finally {
     globalThis.clearTimeout(timer);
   }
@@ -313,6 +361,13 @@ async function extractHttpErrorText(res: Response): Promise<string> {
       if (typeof parsed.message === 'string' && parsed.message.trim()) {
         return `HTTP ${res.status}: ${parsed.message.trim()}`;
       }
+    }
+    if (text.startsWith('<')) {
+      const titleMatch = text.match(/<title[^>]*>([^<]+)<\/title>/i);
+      const stripped = (titleMatch?.[1] || text.replace(/<[^>]+>/g, ' '))
+        .replace(/\s+/g, ' ')
+        .trim();
+      return `HTTP ${res.status}: ${stripped.slice(0, 140) || 'Upstream HTML error'}`;
     }
     return `HTTP ${res.status}: ${text.slice(0, 160)}`;
   } catch {
@@ -337,13 +392,19 @@ async function serverUpsertReport(
 ): Promise<
   ServerRequestResult & { syncVersion?: number; updatedAt?: string }
 > {
+  if (serverCloudApiUnavailable) {
+    return { ok: false, status: 405, error: 'Static host (using Firestore)' };
+  }
   const enriched = {
     ...payload,
     sessionId: payload.sessionId || CLIENT_SESSION_ID,
   };
 
-  // Prefer instant WebSocket delta transport when connected; fall back to HTTP POST cleanly
-  if (realtimeSync.isConnected()) {
+  const serializedBody = JSON.stringify(enriched);
+
+  // Prefer instant WebSocket delta transport for lightweight patches when connected;
+  // use HTTP POST directly for large payloads so WS never stalls waiting for an ack.
+  if (realtimeSync.isConnected() && serializedBody.length < 200_000) {
     const ack = await realtimeSync.sendReportPatch(reportId, enriched);
     if (ack && ack.ok) {
       return {
@@ -364,15 +425,32 @@ async function serverUpsertReport(
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(enriched),
+          body: serializedBody,
         },
         25_000
       );
+      if (isStaticHostApiResponse(res)) {
+        markServerCloudApiUnavailable();
+        return {
+          ok: false,
+          status: res.status,
+          error: await extractHttpErrorText(res),
+        };
+      }
       if (res.ok) {
-        const json = (await res.json().catch(() => ({}))) as {
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
           syncVersion?: number;
           updatedAt?: string;
-        };
+        } | null;
+        if (!json || json.ok === false) {
+          return {
+            ok: false,
+            status: res.status,
+            error: json?.error || 'Unexpected response from report save endpoint',
+          };
+        }
         notifyServerCloudListeners();
         return {
           ok: true,
@@ -407,6 +485,7 @@ async function serverUpsertReport(
   let result = await postOnce();
   if (
     !result.ok &&
+    !serverCloudApiUnavailable &&
     (result.networkError ||
       result.timedOut ||
       (typeof result.status === 'number' && result.status >= 500))
@@ -418,6 +497,7 @@ async function serverUpsertReport(
 }
 
 async function serverDeleteReport(reportId: string): Promise<boolean> {
+  if (serverCloudApiUnavailable) return false;
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(reportId)}`,
@@ -425,6 +505,10 @@ async function serverDeleteReport(reportId: string): Promise<boolean> {
         method: 'DELETE',
       }
     );
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return false;
+    }
     if (res.ok) {
       notifyServerCloudListeners();
       return true;
@@ -438,9 +522,13 @@ async function serverDeleteReport(reportId: string): Promise<boolean> {
 async function serverUpsertPhotos(
   reportId: string,
   photos: Array<{ id: string; data: Record<string, unknown> }>,
-  editorName?: string
+  editorName?: string,
+  reportMeta?: Record<string, unknown>
 ): Promise<ServerRequestResult> {
   if (photos.length === 0) return { ok: true, status: 200 };
+  if (serverCloudApiUnavailable) {
+    return { ok: false, status: 405, error: 'Static host (using Firestore)' };
+  }
   const hasImageData = photos.some(
     (p) => typeof p.data?.dataUrl === 'string' && p.data.dataUrl.length > 0
   );
@@ -460,11 +548,31 @@ async function serverUpsertPhotos(
             photos: chunk,
             sessionId: CLIENT_SESSION_ID,
             editorName: editorName || resolveCurrentAccountActorName(),
+            ...(reportMeta ? { reportMeta } : {}),
           }),
         },
         25_000
       );
+      if (isStaticHostApiResponse(res)) {
+        markServerCloudApiUnavailable();
+        return {
+          ok: false,
+          status: res.status,
+          error: await extractHttpErrorText(res),
+        };
+      }
       if (res.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          ok?: boolean;
+          error?: string;
+        } | null;
+        if (!json || json.ok === false) {
+          return {
+            ok: false,
+            status: res.status,
+            error: json?.error || 'Unexpected response from photo upload endpoint',
+          };
+        }
         return { ok: true, status: res.status };
       }
       return {
@@ -493,6 +601,7 @@ async function serverUpsertPhotos(
     let chunkRes = await postChunk(chunk);
     if (
       !chunkRes.ok &&
+      !serverCloudApiUnavailable &&
       (chunkRes.networkError ||
         chunkRes.timedOut ||
         (typeof chunkRes.status === 'number' && chunkRes.status >= 500))
@@ -516,6 +625,7 @@ async function serverDeletePhotos(
   editorName?: string
 ): Promise<boolean> {
   if (photoIds.length === 0) return true;
+  if (serverCloudApiUnavailable) return false;
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(reportId)}/photos`,
@@ -530,6 +640,10 @@ async function serverDeletePhotos(
         }),
       }
     );
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return false;
+    }
     if (res.ok) {
       if (deleteFromVault) {
         await serverDeleteVaultPhotos(photoIds);
@@ -546,8 +660,13 @@ async function serverDeletePhotos(
 async function serverFetchVaultPhotos(): Promise<
   Array<{ id: string; reportId: string; data: Record<string, unknown> }>
 > {
+  if (serverCloudApiUnavailable) return [];
   try {
     const res = await fetch('/api/cloud/vault-photos');
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return [];
+    }
     if (!res.ok) return [];
     const json = (await res.json()) as {
       photos?: Array<{
@@ -564,12 +683,17 @@ async function serverFetchVaultPhotos(): Promise<
 
 async function serverDeleteVaultPhotos(photoIds: string[]): Promise<boolean> {
   if (photoIds.length === 0) return true;
+  if (serverCloudApiUnavailable) return false;
   try {
     const res = await fetch('/api/cloud/vault-photos', {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ photoIds }),
     });
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return false;
+    }
     return res.ok;
   } catch {
     return false;
@@ -581,9 +705,14 @@ async function serverFetchPhotosForReports(
 ): Promise<
   Array<{ id: string; reportId: string; data: Record<string, unknown> }>
 > {
+  if (serverCloudApiUnavailable) return [];
   try {
     const queryStr = reportIds.map(encodeURIComponent).join(',');
     const res = await fetch(`/api/cloud/photos?reportIds=${queryStr}`);
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return [];
+    }
     if (!res.ok) return [];
     const json = (await res.json()) as {
       photos?: Array<{
@@ -601,10 +730,15 @@ async function serverFetchPhotosForReports(
 async function serverGetShareLink(
   shareId: string
 ): Promise<Record<string, unknown> | null> {
+  if (serverCloudApiUnavailable) return null;
   try {
     const res = await fetch(
       `/api/cloud/share-links/${encodeURIComponent(shareId)}`
     );
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return null;
+    }
     if (!res.ok) return null;
     const json = (await res.json()) as {
       exists?: boolean;
@@ -620,6 +754,7 @@ async function serverUpsertShareLink(
   shareId: string,
   data: Record<string, unknown>
 ): Promise<boolean> {
+  if (serverCloudApiUnavailable) return false;
   try {
     const res = await fetch(
       `/api/cloud/share-links/${encodeURIComponent(shareId)}`,
@@ -629,6 +764,10 @@ async function serverUpsertShareLink(
         body: JSON.stringify({ data }),
       }
     );
+    if (isStaticHostApiResponse(res)) {
+      markServerCloudApiUnavailable();
+      return false;
+    }
     return res.ok;
   } catch {
     return false;
@@ -1535,7 +1674,26 @@ export function uploadSinglePhotoImmediatelyOnline(
       safePhotoId,
     ]);
 
-    // Ensure parent report exists
+    const lightweightReportMeta: Record<string, unknown> = {
+      ownerId: resolvedOwnerId,
+      ownerName: actorName,
+      documentationNo: clampString(
+        report.meta.documentationNo || FORM_DOCUMENTATION_NO,
+        40
+      ),
+      revisionNo: clampString(report.meta.revisionNo || FORM_REVISION_NO, 20),
+      dateOfInspection: clampString(report.meta.dateOfInspection, 20),
+      storeLocation: clampString(report.meta.storeLocation, 200),
+      reportSequence: normalizeReportSequence(report.meta.reportSequence),
+      timeOfInspection: clampString(report.meta.timeOfInspection, 20),
+      timeOfInspectionEnded: clampString(
+        report.meta.timeOfInspectionEnded ?? '',
+        20
+      ),
+      inspectedBy: clampString(report.meta.inspectedBy, 160),
+    };
+
+    // Ensure parent report exists (never let heavy parent payloads block uploading the photo itself)
     if (!ensuredReportIds.has(cacheKey)) {
       const reportPath = `reports/${activeReportId}`;
       const targetRef = doc(db, 'reports', activeReportId);
@@ -1543,7 +1701,7 @@ export function uploadSinglePhotoImmediatelyOnline(
         report,
         syncedIds.length
       );
-      const serverParentRes = await serverUpsertReport(activeReportId, {
+      let serverParentRes = await serverUpsertReport(activeReportId, {
         data: {
           ownerId: resolvedOwnerId,
           ownerName: actorName,
@@ -1555,6 +1713,21 @@ export function uploadSinglePhotoImmediatelyOnline(
         merge: true,
         unionPhotoIds: syncedIds,
       });
+
+      if (!serverParentRes.ok) {
+        // Retry with a lightweight metadata-only parent payload (no signatures/full responses)
+        serverParentRes = await serverUpsertReport(activeReportId, {
+          data: {
+            ...lightweightReportMeta,
+            syncVersion: 1,
+            lastEditedByUid: uid,
+            lastEditedByName: actorName,
+          },
+          merge: true,
+          unionPhotoIds: syncedIds,
+        });
+      }
+
       const serverParentSaved = serverParentRes.ok;
 
       if (!firestoreQuotaExhausted) {
@@ -1601,13 +1774,10 @@ export function uploadSinglePhotoImmediatelyOnline(
             handleFirestoreError(err, OperationType.WRITE, reportPath);
           }
         }
-      } else if (!serverParentSaved) {
-        throw buildServerUploadError(
-          'Could not save the parent report online',
-          serverParentRes
-        );
       }
-      ensuredReportIds.set(cacheKey, resolvedOwnerId);
+      if (serverParentSaved || !firestoreQuotaExhausted) {
+        ensuredReportIds.set(cacheKey, resolvedOwnerId);
+      }
     }
 
     const resp = report.responses[safeItemNumber] ?? createEmptyResponse();
@@ -1649,12 +1819,13 @@ export function uploadSinglePhotoImmediatelyOnline(
 
     let plainPhotoData = buildPlainPhotoData(effectiveDataUrl);
 
-    // Note: POST /api/cloud/reports/:reportId/photos already persists to Cloud SQL
-    // AND mirrors the photo into cloudStore.vaultPhotos, so no duplicate vault POST is needed.
+    // Note: POST /api/cloud/reports/:reportId/photos already persists to Cloud SQL,
+    // auto-creates a stub report if needed via reportMeta, and mirrors into cloudStore.vaultPhotos.
     let serverPhotoRes = await serverUpsertPhotos(
       activeReportId,
       [{ id: safePhotoId, data: plainPhotoData }],
-      actorName
+      actorName,
+      lightweightReportMeta
     );
 
     // Progressively auto-shrink and retry if the proxy rejected payload size (413) or dropped a large upload
@@ -1663,6 +1834,7 @@ export function uploadSinglePhotoImmediatelyOnline(
       if (effectiveDataUrl.length <= targetMaxChars) continue;
       if (
         serverPhotoRes.status !== 413 &&
+        serverPhotoRes.status !== 400 &&
         !serverPhotoRes.networkError &&
         !serverPhotoRes.timedOut &&
         !(typeof serverPhotoRes.status === 'number' && serverPhotoRes.status >= 500)
@@ -1680,7 +1852,8 @@ export function uploadSinglePhotoImmediatelyOnline(
           serverPhotoRes = await serverUpsertPhotos(
             activeReportId,
             [{ id: safePhotoId, data: plainPhotoData }],
-            actorName
+            actorName,
+            lightweightReportMeta
           );
         }
       } catch {
@@ -4106,18 +4279,24 @@ export async function saveChecklistHistoryOnline(
   };
 
   let serverOk = false;
-  try {
-    const res = await fetch(
-      `/api/cloud/reports/${encodeURIComponent(safeReportId)}/history`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ entry: payloadEntry }),
+  if (!serverCloudApiUnavailable) {
+    try {
+      const res = await fetch(
+        `/api/cloud/reports/${encodeURIComponent(safeReportId)}/history`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entry: payloadEntry }),
+        }
+      );
+      if (isStaticHostApiResponse(res)) {
+        markServerCloudApiUnavailable();
+      } else {
+        serverOk = res.ok;
       }
-    );
-    serverOk = res.ok;
-  } catch {
-    // Offline or static host fallback
+    } catch {
+      // Offline or static host fallback
+    }
   }
 
   let firestoreOk = false;
@@ -4268,27 +4447,31 @@ export async function loadChecklistHistoryOnline(
   const photoById = new Map(vaultPhotos.map((p) => [p.id, p]));
   const byId = new Map<string, ChecklistHistoryEntry>();
 
-  try {
-    const res = await fetch(
-      `/api/cloud/reports/${encodeURIComponent(safeReportId)}/history`
-    );
-    if (res.ok) {
-      const json = (await res.json()) as {
-        history?: Array<Record<string, unknown>>;
-      };
-      const rawList = Array.isArray(json.history) ? json.history : [];
-      for (const raw of rawList) {
-        const entry = mapRawHistoryRecordToEntry(
-          raw,
-          safeReportId,
-          photoById,
-          fallbackSignOffs
-        );
-        byId.set(entry.id, entry);
+  if (!serverCloudApiUnavailable) {
+    try {
+      const res = await fetch(
+        `/api/cloud/reports/${encodeURIComponent(safeReportId)}/history`
+      );
+      if (isStaticHostApiResponse(res)) {
+        markServerCloudApiUnavailable();
+      } else if (res.ok) {
+        const json = (await res.json()) as {
+          history?: Array<Record<string, unknown>>;
+        };
+        const rawList = Array.isArray(json.history) ? json.history : [];
+        for (const raw of rawList) {
+          const entry = mapRawHistoryRecordToEntry(
+            raw,
+            safeReportId,
+            photoById,
+            fallbackSignOffs
+          );
+          byId.set(entry.id, entry);
+        }
       }
+    } catch {
+      // Offline or static host fallback
     }
-  } catch {
-    // Offline or static host fallback
   }
 
   if (!firestoreQuotaExhausted) {

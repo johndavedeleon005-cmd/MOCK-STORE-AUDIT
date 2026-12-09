@@ -135,6 +135,9 @@ class RealtimeSyncClient {
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
       return;
     }
+    if (this.disabled) {
+      return;
+    }
     if (this.started) {
       if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
         this.connect();
@@ -143,6 +146,30 @@ class RealtimeSyncClient {
     }
     this.started = true;
     this.connect();
+  }
+
+  private disabled = false;
+
+  public disable(): void {
+    this.disabled = true;
+    this.started = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.setStatus('disconnected');
   }
 
   public getStatus(): RealtimeConnectionStatus {

@@ -325,6 +325,43 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ChecklistHistoryEntry": {
+      "title": "ChecklistHistoryEntry",
+      "description": "A lightweight revision snapshot recorded whenever an inspection checklist is saved or modified.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reportId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "syncVersion": {
+          "type": "integer"
+        },
+        "savedAtIso": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "actorName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "actionLabel": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "changeSummary": {
+          "type": "string",
+          "maxLength": 500
+        }
+      },
+      "required": ["id", "reportId", "savedAtIso"]
     }
   },
   "firestore": {
@@ -339,6 +376,12 @@
         "$ref": "#/entities/InspectionPhoto"
       },
       "description": "Stores individual compressed photo proof documents belonging to a parent inspection report."
+    },
+    "/reports/{reportId}/history/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/ChecklistHistoryEntry"
+      },
+      "description": "Stores lightweight checklist revision history snapshots for a parent inspection report."
     },
     "/shareLinks/{shareId}": {
       "schema": {

@@ -1,5 +1,5 @@
-export const MAX_STANDARD_DATAURL_CHARS = 340_000;
-export const MAX_HD_DATAURL_CHARS = 550_000;
+export const MAX_STANDARD_DATAURL_CHARS = 300_000;
+export const MAX_HD_DATAURL_CHARS = 420_000;
 export const MAX_FIRESTORE_PHOTO_DATAURL_CHARS = 920_000;
 export const HD_UPLOAD_STORAGE_KEY = 'iqaf005_hd_uploads_enabled';
 
@@ -265,6 +265,8 @@ export function compressDrawableToDataUrl(
         [720, 0.62],
         [540, 0.56],
         [420, 0.5],
+        [320, 0.42],
+        [260, 0.38],
       ]
     : [
         [1280, 0.76],
@@ -274,6 +276,7 @@ export function compressDrawableToDataUrl(
         [560, 0.56],
         [420, 0.5],
         [320, 0.45],
+        [260, 0.38],
       ];
 
   const out = document.createElement('canvas');
@@ -367,7 +370,7 @@ async function isLikelyHeicFile(file: File): Promise<boolean> {
   if (mime.includes('heic') || mime.includes('heif')) return true;
   if (HEIC_EXTENSION_REGEX.test(file.name || '')) return true;
   try {
-    const header = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+    const header = new Uint8Array(await file.slice(0, 64).arrayBuffer());
     if (header.length >= 12) {
       const box = String.fromCharCode(
         header[4],
@@ -376,21 +379,39 @@ async function isLikelyHeicFile(file: File): Promise<boolean> {
         header[7]
       );
       if (box === 'ftyp') {
-        const brand = String.fromCharCode(
+        const heicBrands = new Set([
+          'heic',
+          'heix',
+          'hevc',
+          'hevx',
+          'heif',
+          'heim',
+          'heis',
+          'hevm',
+          'hevs',
+          'mif1',
+          'msf1',
+        ]);
+        const majorBrand = String.fromCharCode(
           header[8],
           header[9],
           header[10],
           header[11]
         ).toLowerCase();
-        if (
-          brand === 'heic' ||
-          brand === 'heix' ||
-          brand === 'hevc' ||
-          brand === 'hevx' ||
-          brand === 'mif1' ||
-          brand === 'msf1'
-        ) {
+        if (heicBrands.has(majorBrand)) {
           return true;
+        }
+        // Also scan compatible brands in the ftyp box (starting at byte 16 in 4-byte chunks)
+        for (let offset = 16; offset + 4 <= header.length; offset += 4) {
+          const compat = String.fromCharCode(
+            header[offset],
+            header[offset + 1],
+            header[offset + 2],
+            header[offset + 3]
+          ).toLowerCase();
+          if (heicBrands.has(compat)) {
+            return true;
+          }
         }
       }
     }
