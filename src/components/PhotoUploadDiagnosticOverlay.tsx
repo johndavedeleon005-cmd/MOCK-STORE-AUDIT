@@ -111,7 +111,7 @@ export function PhotoUploadDiagnosticOverlay({
               Photo Upload Diagnostics ({diagnostics.length})
             </h2>
             <p className="text-[11px] text-red-800/80 truncate">
-              Cloud Firestore photo sync error codes &amp; attempt traces
+              Cloud photo sync error codes &amp; attempt traces
             </p>
           </div>
         </div>
@@ -210,12 +210,17 @@ export function PhotoUploadDiagnosticOverlay({
                   <span className="text-slate-400">Network: </span>
                   {entry.online ? 'online' : 'offline'}
                 </div>
-                <div className="truncate">
+                <div
+                  className="truncate"
+                  title={entry.authState.email || entry.authState.uid || undefined}
+                >
                   <span className="text-slate-400">Auth: </span>
                   {entry.authState.signedIn
-                    ? entry.authState.emailVerified
-                      ? 'verified'
-                      : 'unverified'
+                    ? entry.authState.email
+                      ? entry.authState.email
+                      : entry.authState.emailVerified
+                        ? 'verified'
+                        : 'signed-in'
                     : 'signed-out'}
                 </div>
                 {entry.path && (

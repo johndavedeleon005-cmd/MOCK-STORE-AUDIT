@@ -1,4 +1,4 @@
-const CACHE_NAME = 'iqaf005-app-shell-v6';
+const CACHE_NAME = 'iqaf005-app-shell-v8';
 
 const getShellRootUrl = () => new URL('./', self.registration.scope).href;
 const getFaviconUrl = () => new URL('./favicon.ico', self.registration.scope).href;
@@ -110,7 +110,14 @@ function shouldBypassCache(request, url) {
   if (request.method !== 'GET') return true;
   if (url.origin !== self.location.origin) return true;
   if (url.pathname.startsWith('/api/')) return true;
+  if (url.pathname.startsWith('/ws/')) return true;
   if (url.pathname.startsWith('/__/')) return true;
+  if (url.pathname.startsWith('/src/')) return true;
+  if (url.pathname.startsWith('/@vite/')) return true;
+  if (url.pathname.startsWith('/@id/')) return true;
+  if (url.pathname.startsWith('/@fs/')) return true;
+  if (url.pathname.startsWith('/@react-refresh')) return true;
+  if (url.pathname.startsWith('/node_modules/')) return true;
   if (url.searchParams.has('__shell_check')) return true;
   if (request.headers.get('x-app-shell-check') === '1') return true;
   return false;
@@ -187,7 +194,7 @@ self.addEventListener('fetch', (event) => {
       (async () => {
         const cache = await caches.open(CACHE_NAME);
         try {
-          const networkResponse = await fetch(request);
+          const networkResponse = await fetch(request, { cache: 'no-cache' });
           if (networkResponse.ok) {
             await cache.put(request, networkResponse.clone());
           }

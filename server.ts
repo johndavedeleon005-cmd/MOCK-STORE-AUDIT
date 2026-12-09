@@ -1994,10 +1994,8 @@ async function startServer() {
     const filtered = existingList.filter((item) => item.id !== entryId);
     const nextList = [sanitizedEntry, ...filtered].slice(0, 200);
     cloudStore.history[reportId] = nextList;
-    void sqlUpsertHistoryEntry(reportId, entryId, sanitizedEntry).catch(
-      (err) => {
-        console.error('Failed to persist history entry to Cloud SQL:', err);
-      }
+    void runSqlWithRetry(`upsert history ${entryId}`, () =>
+      sqlUpsertHistoryEntry(reportId, entryId, sanitizedEntry)
     );
     schedulePersistCloudStore();
     broadcastCloudEvent({

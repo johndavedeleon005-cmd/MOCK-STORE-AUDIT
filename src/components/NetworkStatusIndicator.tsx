@@ -360,12 +360,12 @@ export function NetworkStatusIndicator({
                   : isActivelySyncing
                     ? 'Active uploads or database saves are currently transferring. Keep this tab open until syncing finishes.'
                     : hasSaveError
-                      ? 'Your latest edits are safe locally on this device, but syncing to Cloud Firestore hit an error. Tap Retry Save Now.'
+                      ? 'Your latest edits are safe locally on this device, but syncing to the cloud database hit an error. Tap Retry Save Now.'
                       : failedPhotoCount > 0
                         ? 'One or more photo proofs failed to upload online. They remain saved locally and can be retried now.'
                         : isSignedIn
-                          ? 'Connected to the network. Photos upload immediately when attached and reports save online to Firestore.'
-                          : 'Connected to the network. Sign in with Google to sync reports and photo proofs online.'}
+                          ? 'Connected to the network. Photos upload immediately when attached and reports save online automatically.'
+                          : 'Connected to the network. Sign in to sync reports and photo proofs online.'}
               </p>
             </div>
           </div>

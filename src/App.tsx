@@ -1425,12 +1425,39 @@ export default function App() {
         loadDraftSyncStateFromDb(),
       ]);
       if (cancelled) return;
-      lastHistorySnapshotRef.current.set(sanitizeId(draft.id, 'insp'), draft);
-      setReport(draft);
-      setLocalReports(history);
+      const normalizeHydratedReport = (rep: InspectionReport): InspectionReport => {
+        let changed = false;
+        const nextResponses = { ...rep.responses };
+        for (const [k, resp] of Object.entries(rep.responses)) {
+          if (resp.photos.some((ph) => ph.uploadState === 'uploading')) {
+            changed = true;
+            nextResponses[Number(k)] = {
+              ...resp,
+              photos: resp.photos.map((ph) =>
+                ph.uploadState === 'uploading'
+                  ? {
+                      ...ph,
+                      uploadState: 'local' as const,
+                      uploadError: undefined,
+                      uploadErrorCode: undefined,
+                    }
+                  : ph
+              ),
+            };
+          }
+        }
+        return changed ? { ...rep, responses: nextResponses } : rep;
+      };
+
+      const cleanDraft = normalizeHydratedReport(draft);
+      const cleanHistory = history.map(normalizeHydratedReport);
+
+      lastHistorySnapshotRef.current.set(sanitizeId(cleanDraft.id, 'insp'), cleanDraft);
+      setReport(cleanDraft);
+      setLocalReports(cleanHistory);
       setLocalPhotos(photos);
 
-      if (syncState && syncState.reportId === draft.id) {
+      if (syncState && syncState.reportId === cleanDraft.id) {
         if (syncState.lastSyncedAt) {
           setLastSyncedAt(syncState.lastSyncedAt);
         }
@@ -2475,6 +2502,7 @@ export default function App() {
       return false;
     }
 
+    const currentAccount = activeAccountRef.current;
     const finalDetails = extractFirebaseErrorDetails(lastErr);
     const diagnosticEntry: PhotoUploadDiagnostic = {
       id: `${photo.id}-${Date.now()}`,
@@ -2495,10 +2523,16 @@ export default function App() {
       attempts: attemptLogs.length,
       attemptLogs,
       authState: {
-        signedIn: Boolean(activeUser),
+        signedIn: Boolean(activeUser || currentAccount || activeUid),
         uid: activeUid,
-        email: activeUser?.email ?? null,
-        emailVerified: activeUser?.emailVerified ?? null,
+        email:
+          activeUser?.email ||
+          (currentAccount
+            ? `${currentAccount.username} (${currentAccount.inspectorName})`
+            : null),
+        emailVerified: activeUser
+          ? activeUser.emailVerified
+          : Boolean(currentAccount || activeUid),
       },
       online: typeof navigator !== 'undefined' ? navigator.onLine : true,
       retrying: false,

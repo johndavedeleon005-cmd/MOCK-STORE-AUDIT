@@ -324,9 +324,11 @@ export async function registerAppShellServiceWorker(): Promise<void> {
 
     const reg = await navigator.serviceWorker.register(swUrl, {
       scope: scopeUrl,
+      updateViaCache: 'none',
     });
     swRegistration = reg;
     wireRegistrationLifecycle(reg);
+    void reg.update().catch(() => undefined);
   } catch {
     // Service worker may be disallowed in restricted contexts; fallback checks still work
   }

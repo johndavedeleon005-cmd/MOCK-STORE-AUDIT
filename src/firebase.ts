@@ -288,23 +288,23 @@ function describeFirebaseErrorCode(code: string): {
       return {
         friendlySummary: 'Permission denied',
         guidance:
-          'Cloud Firestore rejected the write request. Tap Retry to re-sync your photo.',
+          'The cloud server rejected the write request. Tap Retry to re-sync your photo.',
         retryable: true,
       };
     case 'storage/unauthenticated':
     case 'unauthenticated':
       return {
-        friendlySummary: 'Authentication required',
+        friendlySummary: 'Session refresh required',
         guidance:
-          'Your Firebase session expired or is missing. Sign out and sign in with Google again, then retry the photo upload.',
-        retryable: false,
+          'Your cloud session needs to refresh. Tap Retry or reload the page to continue syncing.',
+        retryable: true,
       };
     case 'storage/quota-exceeded':
     case 'resource-exhausted':
       return {
         friendlySummary: 'Cloud quota exceeded',
         guidance:
-          'Daily Cloud Firestore write quota has been reached. Your photo remains safely cached locally and can be synced once quota resets.',
+          'Cloud write quota has been reached. Your photo remains safely cached locally and can be synced once quota resets.',
         retryable: false,
       };
     case 'storage/retry-limit-exceeded':

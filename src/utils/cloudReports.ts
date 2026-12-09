@@ -355,50 +355,66 @@ async function serverUpsertReport(
     }
   }
 
-  try {
-    const res = await fetchWithTimeout(
-      `/api/cloud/reports/${encodeURIComponent(reportId)}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(enriched),
-      },
-      25_000
-    );
-    if (res.ok) {
-      const json = (await res.json().catch(() => ({}))) as {
-        syncVersion?: number;
-        updatedAt?: string;
-      };
-      notifyServerCloudListeners();
+  const postOnce = async (): Promise<
+    ServerRequestResult & { syncVersion?: number; updatedAt?: string }
+  > => {
+    try {
+      const res = await fetchWithTimeout(
+        `/api/cloud/reports/${encodeURIComponent(reportId)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(enriched),
+        },
+        25_000
+      );
+      if (res.ok) {
+        const json = (await res.json().catch(() => ({}))) as {
+          syncVersion?: number;
+          updatedAt?: string;
+        };
+        notifyServerCloudListeners();
+        return {
+          ok: true,
+          status: res.status,
+          syncVersion:
+            typeof json.syncVersion === 'number' ? json.syncVersion : undefined,
+          updatedAt:
+            typeof json.updatedAt === 'string' ? json.updatedAt : undefined,
+        };
+      }
       return {
-        ok: true,
+        ok: false,
         status: res.status,
-        syncVersion:
-          typeof json.syncVersion === 'number' ? json.syncVersion : undefined,
-        updatedAt:
-          typeof json.updatedAt === 'string' ? json.updatedAt : undefined,
+        error: await extractHttpErrorText(res),
+      };
+    } catch (err) {
+      const timedOut =
+        err instanceof DOMException && err.name === 'AbortError';
+      return {
+        ok: false,
+        timedOut,
+        networkError: !timedOut,
+        error: timedOut
+          ? 'Request timed out after 25s'
+          : err instanceof Error && err.message
+            ? err.message
+            : 'Network request failed',
       };
     }
-    return {
-      ok: false,
-      status: res.status,
-      error: await extractHttpErrorText(res),
-    };
-  } catch (err) {
-    const timedOut =
-      err instanceof DOMException && err.name === 'AbortError';
-    return {
-      ok: false,
-      timedOut,
-      networkError: !timedOut,
-      error: timedOut
-        ? 'Request timed out after 25s'
-        : err instanceof Error && err.message
-          ? err.message
-          : 'Network request failed',
-    };
+  };
+
+  let result = await postOnce();
+  if (
+    !result.ok &&
+    (result.networkError ||
+      result.timedOut ||
+      (typeof result.status === 'number' && result.status >= 500))
+  ) {
+    await new Promise((resolve) => globalThis.setTimeout(resolve, 600));
+    result = await postOnce();
   }
+  return result;
 }
 
 async function serverDeleteReport(reportId: string): Promise<boolean> {
@@ -425,10 +441,16 @@ async function serverUpsertPhotos(
   editorName?: string
 ): Promise<ServerRequestResult> {
   if (photos.length === 0) return { ok: true, status: 200 };
-  const CHUNK_SIZE = 2;
-  try {
-    for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
-      const chunk = photos.slice(i, i + CHUNK_SIZE);
+  const hasImageData = photos.some(
+    (p) => typeof p.data?.dataUrl === 'string' && p.data.dataUrl.length > 0
+  );
+  // Send 1 full photo per HTTP request so mobile connections & proxies never trip body limits
+  const CHUNK_SIZE = hasImageData ? 1 : 25;
+
+  const postChunk = async (
+    chunk: Array<{ id: string; data: Record<string, unknown> }>
+  ): Promise<ServerRequestResult> => {
+    try {
       const res = await fetchWithTimeout(
         `/api/cloud/reports/${encodeURIComponent(reportId)}/photos`,
         {
@@ -442,30 +464,49 @@ async function serverUpsertPhotos(
         },
         25_000
       );
-      if (!res.ok) {
-        return {
-          ok: false,
-          status: res.status,
-          error: await extractHttpErrorText(res),
-        };
+      if (res.ok) {
+        return { ok: true, status: res.status };
       }
+      return {
+        ok: false,
+        status: res.status,
+        error: await extractHttpErrorText(res),
+      };
+    } catch (err) {
+      const timedOut =
+        err instanceof DOMException && err.name === 'AbortError';
+      return {
+        ok: false,
+        timedOut,
+        networkError: !timedOut,
+        error: timedOut
+          ? 'Photo upload timed out after 25s'
+          : err instanceof Error && err.message
+            ? err.message
+            : 'Network request failed',
+      };
     }
-    notifyServerCloudListeners();
-    return { ok: true, status: 200 };
-  } catch (err) {
-    const timedOut =
-      err instanceof DOMException && err.name === 'AbortError';
-    return {
-      ok: false,
-      timedOut,
-      networkError: !timedOut,
-      error: timedOut
-        ? 'Photo upload timed out after 25s'
-        : err instanceof Error && err.message
-          ? err.message
-          : 'Network request failed',
-    };
+  };
+
+  for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
+    const chunk = photos.slice(i, i + CHUNK_SIZE);
+    let chunkRes = await postChunk(chunk);
+    if (
+      !chunkRes.ok &&
+      (chunkRes.networkError ||
+        chunkRes.timedOut ||
+        (typeof chunkRes.status === 'number' && chunkRes.status >= 500))
+    ) {
+      await new Promise((resolve) => globalThis.setTimeout(resolve, 600));
+      chunkRes = await postChunk(chunk);
+    }
+    if (!chunkRes.ok) {
+      return chunkRes;
+    }
   }
+
+  notifyServerCloudListeners();
+  return { ok: true, status: 200 };
 }
 
 async function serverDeletePhotos(
@@ -1616,17 +1657,22 @@ export function uploadSinglePhotoImmediatelyOnline(
       actorName
     );
 
-    // Auto-shrink and retry once if the proxy rejected payload size (413) or dropped a large upload
-    if (
-      !serverPhotoRes.ok &&
-      (serverPhotoRes.status === 413 ||
-        ((serverPhotoRes.networkError || serverPhotoRes.timedOut) &&
-          effectiveDataUrl.length > 320_000))
-    ) {
+    // Progressively auto-shrink and retry if the proxy rejected payload size (413) or dropped a large upload
+    for (const targetMaxChars of [260_000, 150_000]) {
+      if (serverPhotoRes.ok) break;
+      if (effectiveDataUrl.length <= targetMaxChars) continue;
+      if (
+        serverPhotoRes.status !== 413 &&
+        !serverPhotoRes.networkError &&
+        !serverPhotoRes.timedOut &&
+        !(typeof serverPhotoRes.status === 'number' && serverPhotoRes.status >= 500)
+      ) {
+        break;
+      }
       try {
         const lighterDataUrl = await ensureSafePhotoDataUrl(effectiveDataUrl, {
           hd: false,
-          maxChars: 320_000,
+          maxChars: targetMaxChars,
         });
         if (lighterDataUrl && lighterDataUrl.length < effectiveDataUrl.length) {
           effectiveDataUrl = lighterDataUrl;
@@ -1638,7 +1684,7 @@ export function uploadSinglePhotoImmediatelyOnline(
           );
         }
       } catch {
-        // Keep original serverPhotoRes failure details
+        break;
       }
     }
 
@@ -2175,11 +2221,10 @@ export function autosaveReportDocumentOnline(
         }
       }
     } else if (!serverSaved) {
-      const err = new Error(
-        'Could not reach the online cloud server for autosave.'
-      ) as Error & { code?: string };
-      err.code = 'unavailable';
-      throw err;
+      throw buildServerUploadError(
+        'Could not save this report online',
+        serverRes
+      );
     }
 
     ensuredReportIds.set(cacheKey, uid);
@@ -2449,36 +2494,96 @@ export function saveReportOnline(
       }
     }
 
-    // Mirror all photos to the server Cloud SQL database in safe chunks
-    // (POST /api/cloud/reports/:reportId/photos already archives every photo into vaultPhotos)
-    let serverPhotosRes: ServerRequestResult = { ok: true, status: 200 };
-    if (photoWriteOps.length > 0) {
-      const batchPayloads = photoWriteOps.map((op) => ({
-        id: op.photoId,
-        data: op.plainFullData,
-      }));
-      serverPhotosRes = await serverUpsertPhotos(
+    // Mirror photos to the server Cloud SQL database:
+    // - Already-synced photos only send tiny metadata updates (caption/complied/deviation)
+    // - Unsynced photos upload individually with progressive auto-shrink fallback so one large photo never blocks the report save
+    const serverFailedPhotoIds = new Set<string>();
+    let lastServerPhotoError: ServerRequestResult = { ok: true, status: 200 };
+    const shrunkDataUrlByPhotoId = new Map<string, string>();
+
+    const serverMetaOps = photoWriteOps.filter((op) => !op.needsFullUpload);
+    if (serverMetaOps.length > 0) {
+      await serverUpsertPhotos(
         safeReportId,
-        batchPayloads,
+        serverMetaOps.map((op) => ({
+          id: op.photoId,
+          data: op.plainMetaData,
+        })),
         actorName
       );
     }
-    const serverPhotosSaved = serverPhotosRes.ok;
 
+    const serverFullOps = photoWriteOps.filter((op) => op.needsFullUpload);
+    for (const op of serverFullOps) {
+      let effectiveData = op.plainFullData;
+      let res = await serverUpsertPhotos(
+        safeReportId,
+        [{ id: op.photoId, data: effectiveData }],
+        actorName
+      );
+
+      for (const targetMaxChars of [260_000, 150_000]) {
+        if (res.ok) break;
+        const currUrl =
+          typeof effectiveData.dataUrl === 'string' ? effectiveData.dataUrl : '';
+        if (currUrl.length <= targetMaxChars) continue;
+        try {
+          const lighter = await ensureSafePhotoDataUrl(currUrl, {
+            hd: false,
+            maxChars: targetMaxChars,
+          });
+          if (lighter && lighter.length < currUrl.length) {
+            effectiveData = { ...effectiveData, dataUrl: lighter };
+            res = await serverUpsertPhotos(
+              safeReportId,
+              [{ id: op.photoId, data: effectiveData }],
+              actorName
+            );
+            if (res.ok) {
+              shrunkDataUrlByPhotoId.set(op.photoId, lighter);
+            }
+          }
+        } catch {
+          break;
+        }
+      }
+
+      if (!res.ok) {
+        serverFailedPhotoIds.add(op.photoId);
+        lastServerPhotoError = res;
+      }
+    }
+
+    if (shrunkDataUrlByPhotoId.size > 0) {
+      for (const item of ALL_CHECKLIST_ITEMS) {
+        const resp = updatedResponses[item.number];
+        if (!resp || resp.photos.length === 0) continue;
+        let touched = false;
+        const nextPhotos = resp.photos.map((ph) => {
+          const shrunk = shrunkDataUrlByPhotoId.get(ph.id);
+          if (!shrunk) return ph;
+          touched = true;
+          return { ...ph, dataUrl: shrunk };
+        });
+        if (touched) {
+          updatedResponses[item.number] = { ...resp, photos: nextPhotos };
+        }
+      }
+    }
+
+    const serverPhotosSaved = serverFailedPhotoIds.size === 0;
     const failedChunkPhotoIds = new Set<string>();
     let fatalBatchError: unknown = null;
 
     if (firestoreQuotaExhausted) {
       if (!serverPhotosSaved) {
-        for (const op of photoWriteOps) {
-          if (op.needsFullUpload) {
-            failedChunkPhotoIds.add(op.photoId);
-            failedPhotoCount += 1;
-          }
+        for (const failedId of serverFailedPhotoIds) {
+          failedChunkPhotoIds.add(failedId);
+          failedPhotoCount += 1;
         }
         fatalBatchError = buildServerUploadError(
-          'Could not upload photo batch to the online cloud server',
-          serverPhotosRes
+          'Could not upload photo to the online cloud server',
+          lastServerPhotoError
         );
       }
     } else {
@@ -2654,7 +2759,7 @@ export function saveReportOnline(
         responses: updatedResponses,
         signOffs: syncedSignOffs,
       },
-      syncVersion: nextSyncVersion,
+      syncVersion: authoritativeSyncVersion,
       syncedPhotoCount: confirmedPhotoIds.length,
       failedPhotoCount,
     };
