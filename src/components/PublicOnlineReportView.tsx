@@ -1267,7 +1267,27 @@ export function PublicOnlineReportView({
                               {item.number}
                             </td>
                             <td className="py-2.5 px-3 text-slate-900">
-                              <div>{item.text}</div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span>{item.text}</span>
+                                {resp.photos.length > 0 && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono text-[10.5px] font-semibold tabular-nums shrink-0"
+                                    title={`${resp.photos.length} ${
+                                      resp.photos.length === 1
+                                        ? 'photo attached'
+                                        : 'photos attached'
+                                    }`}
+                                  >
+                                    <Camera className="w-3 h-3 text-emerald-700 shrink-0" />
+                                    <span>
+                                      {resp.photos.length}{' '}
+                                      {resp.photos.length === 1
+                                        ? 'Photo'
+                                        : 'Photos'}
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
                               {photoNums.length > 0 && (
                                 <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                                   {resp.photos.map((photo, pIdx) => (

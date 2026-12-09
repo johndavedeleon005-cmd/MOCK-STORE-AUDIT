@@ -204,9 +204,34 @@ export function InspectionItemRow({
             {String(item.number).padStart(2, '0')}
           </span>
           <div className="flex-1 min-w-0">
-            <p className="text-[14.5px] leading-snug text-slate-900">
-              {item.text}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-[14.5px] leading-snug text-slate-900">
+                {item.text}
+              </p>
+              {response.photos.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onInspectPhoto(response.photos[0])}
+                  title={`${response.photos.length} ${
+                    response.photos.length === 1
+                      ? 'photo attached'
+                      : 'photos attached'
+                  } — click to preview`}
+                  aria-label={`${response.photos.length} ${
+                    response.photos.length === 1
+                      ? 'photo attached'
+                      : 'photos attached'
+                  }`}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 font-mono text-[11px] font-semibold tabular-nums transition-colors shrink-0"
+                >
+                  <Camera className="w-3 h-3 text-emerald-700 shrink-0" />
+                  <span>
+                    {response.photos.length}{' '}
+                    {response.photos.length === 1 ? 'Photo' : 'Photos'}
+                  </span>
+                </button>
+              )}
+            </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5 text-xs text-slate-500">
               {!isNonCompliant && (
                 <button
@@ -231,14 +256,6 @@ export function InspectionItemRow({
                 <span className="inline-flex items-center gap-1 text-red-700 font-medium">
                   <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                   Record deviation and corrective action for &ldquo;No&rdquo;
-                </span>
-              )}
-              {response.photos.length > 0 && (
-                <span className="font-mono tabular-nums text-slate-600">
-                  {response.photos.length}{' '}
-                  {response.photos.length === 1
-                    ? 'photo attached'
-                    : 'photos attached'}
                 </span>
               )}
             </div>
@@ -288,7 +305,7 @@ export function InspectionItemRow({
           <input
             ref={galleryInputRef}
             type="file"
-            accept="image/*"
+            accept="image/*,.heic,.heif,.HEIC,.HEIF"
             multiple
             onChange={handleGallerySelection}
             className="hidden"

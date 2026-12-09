@@ -16,6 +16,27 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 
 export const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
+export const GOOGLE_DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/drive.activity',
+  'https://www.googleapis.com/auth/drive.activity.readonly',
+  'https://www.googleapis.com/auth/drive.appdata',
+  'https://www.googleapis.com/auth/drive.apps.readonly',
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.install',
+  'https://www.googleapis.com/auth/drive.meet.readonly',
+  'https://www.googleapis.com/auth/drive.metadata',
+  'https://www.googleapis.com/auth/drive.metadata.readonly',
+  'https://www.googleapis.com/auth/drive.photos.readonly',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/drive.scripts',
+] as const;
+
+export const WORKSPACE_SCOPES = [
+  GMAIL_SEND_SCOPE,
+  ...GOOGLE_DRIVE_SCOPES,
+] as const;
+
 const PUBLIC_INSPECTOR_ID_KEY = 'iqaf005_public_inspector_id';
 
 export function getOrCreatePublicInspectorId(): string {
@@ -69,19 +90,44 @@ export const db = (() => {
 })();
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
-googleProvider.addScope(GMAIL_SEND_SCOPE);
+WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-// Keep Gmail OAuth access token and Firebase ID token strictly in memory (never in localStorage/sessionStorage)
+// Keep Google Workspace OAuth access token and Firebase ID token strictly in memory (never in localStorage/sessionStorage)
 let cachedGmailAccessToken: string | null = null;
 let cachedGmailAccountEmail: string | null = null;
+let cachedDriveAccessToken: string | null = null;
+let cachedDriveAccountEmail: string | null = null;
 let cachedFirebaseIdToken: string | null = null;
+
+type DriveAuthListener = (token: string | null, email: string | null) => void;
+const driveAuthListeners = new Set<DriveAuthListener>();
+
+function notifyDriveAuthListeners() {
+  driveAuthListeners.forEach((listener) => {
+    try {
+      listener(cachedDriveAccessToken, cachedDriveAccountEmail || auth.currentUser?.email || null);
+    } catch {
+      // Ignore listener errors
+    }
+  });
+}
+
+export function subscribeGoogleDriveAuth(listener: DriveAuthListener): () => void {
+  driveAuthListeners.add(listener);
+  return () => {
+    driveAuthListeners.delete(listener);
+  };
+}
 
 onAuthStateChanged(auth, (currentUser) => {
   if (!currentUser) {
     cachedGmailAccessToken = null;
     cachedGmailAccountEmail = null;
+    cachedDriveAccessToken = null;
+    cachedDriveAccountEmail = null;
     cachedFirebaseIdToken = null;
+    notifyDriveAuthListeners();
     return;
   }
   void (async () => {
@@ -113,6 +159,19 @@ export function getGmailAccountEmail(): string | null {
 
 export function clearGmailAccessToken(): void {
   cachedGmailAccessToken = null;
+}
+
+export function getGoogleDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function getGoogleDriveAccountEmail(): string | null {
+  return cachedDriveAccountEmail || cachedGmailAccountEmail || auth.currentUser?.email || null;
+}
+
+export function clearGoogleDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+  notifyDriveAuthListeners();
 }
 
 export enum OperationType {
@@ -402,8 +461,45 @@ export async function signInWithGoogle() {
   if (credential?.accessToken) {
     cachedGmailAccessToken = credential.accessToken;
     cachedGmailAccountEmail = result.user.email ?? null;
+    cachedDriveAccessToken = credential.accessToken;
+    cachedDriveAccountEmail = result.user.email ?? null;
+    notifyDriveAuthListeners();
   }
   return result;
+}
+
+export async function connectGoogleDrive(forceAccountSelect = false): Promise<{
+  accessToken: string;
+  email: string | null;
+}> {
+  const provider = new GoogleAuthProvider();
+  WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
+  const params: Record<string, string> = {};
+  if (forceAccountSelect) {
+    params.prompt = 'select_account';
+  } else if (auth.currentUser?.email) {
+    params.login_hint = auth.currentUser.email;
+  } else {
+    params.prompt = 'select_account';
+  }
+  provider.setCustomParameters(params);
+
+  const result = await signInWithPopup(auth, provider);
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  if (!credential?.accessToken) {
+    throw new Error(
+      'Google did not return a Google Drive access token. Please allow Google Drive permissions and try again.'
+    );
+  }
+  cachedDriveAccessToken = credential.accessToken;
+  cachedDriveAccountEmail = result.user.email ?? null;
+  cachedGmailAccessToken = credential.accessToken;
+  cachedGmailAccountEmail = result.user.email ?? null;
+  notifyDriveAuthListeners();
+  return {
+    accessToken: credential.accessToken,
+    email: cachedDriveAccountEmail,
+  };
 }
 
 export async function connectGmailForSending(forceAccountSelect = false): Promise<{
@@ -411,7 +507,7 @@ export async function connectGmailForSending(forceAccountSelect = false): Promis
   email: string | null;
 }> {
   const provider = new GoogleAuthProvider();
-  provider.addScope(GMAIL_SEND_SCOPE);
+  WORKSPACE_SCOPES.forEach((scope) => provider.addScope(scope));
   const params: Record<string, string> = {};
   if (forceAccountSelect) {
     params.prompt = 'select_account';
@@ -431,6 +527,9 @@ export async function connectGmailForSending(forceAccountSelect = false): Promis
   }
   cachedGmailAccessToken = credential.accessToken;
   cachedGmailAccountEmail = result.user.email ?? null;
+  cachedDriveAccessToken = credential.accessToken;
+  cachedDriveAccountEmail = result.user.email ?? null;
+  notifyDriveAuthListeners();
   return {
     accessToken: credential.accessToken,
     email: cachedGmailAccountEmail,
@@ -440,6 +539,9 @@ export async function connectGmailForSending(forceAccountSelect = false): Promis
 export async function signOutUser() {
   cachedGmailAccessToken = null;
   cachedGmailAccountEmail = null;
+  cachedDriveAccessToken = null;
+  cachedDriveAccountEmail = null;
+  notifyDriveAuthListeners();
   return signOut(auth);
 }
 

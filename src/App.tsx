@@ -14,6 +14,7 @@ import {
   FileSpreadsheet,
   FileText,
   FolderKanban,
+  HardDrive,
   History,
   Images,
   LayoutDashboard,
@@ -63,10 +64,13 @@ import {
 } from './data/checklistData';
 import {
   auth,
+  clearGoogleDriveAccessToken,
   extractFirebaseErrorDetails,
+  getGoogleDriveAccessToken,
   getOrCreatePublicInspectorId,
   signInWithGoogle,
   signOutUser,
+  subscribeGoogleDriveAuth,
 } from './firebase';
 import type {
   ChecklistHistoryEntry,
@@ -163,6 +167,7 @@ import { BranchDashboardView } from './components/BranchDashboardView';
 import { CameraCaptureModal } from './components/CameraCaptureModal';
 import { ChecklistHistoryModal } from './components/ChecklistHistoryModal';
 import { EmailReportModal } from './components/EmailReportModal';
+import { GoogleDriveModal } from './components/GoogleDriveModal';
 import { InspectionItemRow } from './components/InspectionItemRow';
 import { InspectionSummaryView } from './components/InspectionSummaryView';
 import { JiangNanLogo } from './components/JiangNanLogo';
@@ -201,6 +206,13 @@ import {
   initializeAppShellDetection,
   subscribeToAppShellStatus,
 } from './utils/appShellStatus';
+import {
+  getDriveAutoSyncSetting,
+  setDriveAutoSyncSetting,
+  uploadDownloadedReportToDrive,
+  uploadMergedReportToDrive,
+  uploadPhotoProofToDrive,
+} from './utils/googleDriveSync';
 
 type ViewMode = 'dashboard' | 'reports' | 'form' | 'summary' | 'photos' | 'report';
 type FilterMode = 'all' | 'unanswered' | 'Yes' | 'No' | 'N/A' | 'photos';
@@ -317,6 +329,29 @@ export default function App() {
     }
   );
   const [isQrModalOpen, setIsQrModalOpen] = useState<boolean>(false);
+  const [isDriveModalOpen, setIsDriveModalOpen] = useState<boolean>(false);
+  const [isDriveConnected, setIsDriveConnected] = useState<boolean>(() =>
+    Boolean(getGoogleDriveAccessToken())
+  );
+  const [driveAutoUploadEnabled, setDriveAutoUploadEnabled] = useState<boolean>(
+    () => getDriveAutoSyncSetting()
+  );
+  const [isUploadingToDrive, setIsUploadingToDrive] = useState<boolean>(false);
+  const [recentDriveUploadNote, setRecentDriveUploadNote] = useState<
+    string | null
+  >(null);
+
+  useEffect(() => {
+    setIsDriveConnected(Boolean(getGoogleDriveAccessToken()));
+    return subscribeGoogleDriveAuth((token) => {
+      setIsDriveConnected(Boolean(token));
+    });
+  }, []);
+
+  const handleToggleDriveAutoUpload = useCallback((enabled: boolean) => {
+    setDriveAutoUploadEnabled(enabled);
+    setDriveAutoSyncSetting(enabled);
+  }, []);
   const [isClaimingShareLink, setIsClaimingShareLink] = useState(false);
   const [loadingCloudReports, setLoadingCloudReports] = useState(false);
   const [cloudPhotos, setCloudPhotos] = useState<StoredPhotoRecord[]>([]);
@@ -2552,6 +2587,39 @@ export default function App() {
         }
       });
 
+    // Automatically upload attached photos to organized Google Drive folders if Google Drive is connected & auto-upload is enabled
+    const driveToken = getGoogleDriveAccessToken();
+    if (driveToken && driveAutoUploadEnabled && shouldUploadNow) {
+      void (async () => {
+        setIsUploadingToDrive(true);
+        let drivePhotoUploaded = 0;
+        try {
+          for (const photo of preparedPhotos) {
+            await uploadPhotoProofToDrive({
+              report: reportRef.current,
+              itemNumber,
+              photo,
+              accessToken: driveToken,
+              overwriteExisting: true,
+            });
+            drivePhotoUploaded++;
+          }
+          if (drivePhotoUploaded > 0) {
+            setRecentDriveUploadNote(
+              `Uploaded ${drivePhotoUploaded} photo(s) for Item #${itemNumber} to Google Drive`
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.toLowerCase().includes('expired') || msg.includes('401')) {
+            clearGoogleDriveAccessToken();
+          }
+        } finally {
+          setIsUploadingToDrive(false);
+        }
+      })();
+    }
+
     if (shouldUploadNow) {
       showToast(
         `Auto-saving & syncing ${preparedPhotos.length} ${preparedPhotos.length === 1 ? 'photo' : 'photos'} (${hdUploadsEnabled ? 'HD' : 'Std'})…`
@@ -2571,7 +2639,7 @@ export default function App() {
         }
         if (failed === 0 && succeeded > 0) {
           showToast(
-            `${succeeded} ${succeeded === 1 ? 'photo' : 'photos'} auto-saved & synced to cloud`
+            `${succeeded} ${succeeded === 1 ? 'photo' : 'photos'} auto-saved & synced to cloud${driveToken && driveAutoUploadEnabled ? ' + Google Drive' : ''}`
           );
         } else if (failed > 0) {
           setHasUnsavedCloudChanges(true);
@@ -3969,6 +4037,58 @@ export default function App() {
     }
   };
 
+  const autoUploadDownloadedReportToDrive = useCallback(
+    (
+      targetReport: InspectionReport,
+      blob: Blob,
+      fileName: string,
+      mimeType: string,
+      formatLabel: string
+    ) => {
+      const driveToken = getGoogleDriveAccessToken();
+      if (!driveToken || !driveAutoUploadEnabled) return;
+      void (async () => {
+        setIsUploadingToDrive(true);
+        try {
+          const { folders } = await uploadDownloadedReportToDrive({
+            report: targetReport,
+            blob,
+            fileName,
+            mimeType,
+            accessToken: driveToken,
+            overwriteExisting: true,
+          });
+          // Also ensure any attached photos on this report are organized in Google Drive
+          const photosToSync = collectIndexedPhotos(targetReport);
+          for (const entry of photosToSync) {
+            await uploadPhotoProofToDrive({
+              report: targetReport,
+              itemNumber: entry.itemNumber,
+              photo: entry.photo,
+              photoIndex: entry.photoIndex,
+              accessToken: driveToken,
+              overwriteExisting: true,
+            });
+          }
+          setRecentDriveUploadNote(
+            `Saved ${fileName} (+${photosToSync.length} photos) to Drive/${folders.branchName}/${folders.reportFolderName}`
+          );
+          showToast(
+            `${formatLabel} downloaded & organized in Google Drive (${folders.branchName} / ${folders.reportFolderName})`
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg.toLowerCase().includes('expired') || msg.includes('401')) {
+            clearGoogleDriveAccessToken();
+          }
+        } finally {
+          setIsUploadingToDrive(false);
+        }
+      })();
+    },
+    [driveAutoUploadEnabled]
+  );
+
   const handleDownloadCloudReportPdf = async (reportId: string) => {
     setBusyReportId(reportId);
     try {
@@ -3981,8 +4101,19 @@ export default function App() {
         showToast('Report not found');
         return;
       }
-      await exportInspectionToPdf(withResolvedSequence(loaded.report), exportOptions);
+      const resolved = withResolvedSequence(loaded.report);
+      const { blob, fileName } = await exportInspectionToPdf(
+        resolved,
+        exportOptions
+      );
       showToast('PDF report downloaded');
+      autoUploadDownloadedReportToDrive(
+        resolved,
+        blob,
+        fileName,
+        'application/pdf',
+        'PDF report'
+      );
     } catch {
       showToast('Could not download report PDF');
     } finally {
@@ -4002,8 +4133,16 @@ export default function App() {
         showToast('Report not found');
         return;
       }
-      await exportInspectionToExcel(withResolvedSequence(loaded.report));
+      const resolved = withResolvedSequence(loaded.report);
+      const { blob, fileName } = await exportInspectionToExcel(resolved);
       showToast('Excel (.xlsx) report downloaded');
+      autoUploadDownloadedReportToDrive(
+        resolved,
+        blob,
+        fileName,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Excel (.xlsx) report'
+      );
     } catch {
       showToast('Could not download Excel report');
     } finally {
@@ -4023,11 +4162,19 @@ export default function App() {
         showToast('Report not found');
         return;
       }
-      await exportInspectionToDocx(
-        withResolvedSequence(loaded.report),
+      const resolved = withResolvedSequence(loaded.report);
+      const { blob, fileName } = await exportInspectionToDocx(
+        resolved,
         exportOptions
       );
       showToast('Word (.docx) report downloaded');
+      autoUploadDownloadedReportToDrive(
+        resolved,
+        blob,
+        fileName,
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'Word (.docx) report'
+      );
     } catch {
       showToast('Could not download Word (.docx) report');
     } finally {
@@ -4347,6 +4494,46 @@ export default function App() {
           result.reportCount === 1 ? 'report' : 'reports'
         }, ${result.pageCount} pages)`
       );
+
+      const driveToken = getGoogleDriveAccessToken();
+      if (
+        driveToken &&
+        driveAutoUploadEnabled &&
+        result.blob &&
+        result.fileName
+      ) {
+        if (resolvedReports.length === 1) {
+          autoUploadDownloadedReportToDrive(
+            resolvedReports[0],
+            result.blob,
+            result.fileName,
+            'application/pdf',
+            'PDF report'
+          );
+        } else {
+          void (async () => {
+            setIsUploadingToDrive(true);
+            try {
+              await uploadMergedReportToDrive({
+                blob: result.blob!,
+                fileName: result.fileName!,
+                reportCount: result.reportCount,
+                accessToken: driveToken,
+              });
+              setRecentDriveUploadNote(
+                `Uploaded ${result.fileName} to Drive / Consolidated & Merged Reports`
+              );
+              showToast(
+                'Merged PDF also uploaded to Google Drive (Consolidated & Merged Reports)'
+              );
+            } catch {
+              // ignore background upload errors
+            } finally {
+              setIsUploadingToDrive(false);
+            }
+          })();
+        }
+      }
     } catch {
       showToast('Could not export merged PDF');
     } finally {
@@ -4443,8 +4630,19 @@ export default function App() {
   const handleExportPdf = async () => {
     setIsExporting(true);
     try {
-      await exportInspectionToPdf(report, exportOptions);
+      const resolved = withResolvedSequence(report);
+      const { blob, fileName } = await exportInspectionToPdf(
+        resolved,
+        exportOptions
+      );
       showToast('PDF exported successfully');
+      autoUploadDownloadedReportToDrive(
+        resolved,
+        blob,
+        fileName,
+        'application/pdf',
+        'PDF report'
+      );
     } catch {
       showToast('Could not generate PDF. Please try again.');
     } finally {
@@ -4455,8 +4653,16 @@ export default function App() {
   const handleExportExcel = async () => {
     setIsExportingExcel(true);
     try {
-      await exportInspectionToExcel(report);
+      const resolved = withResolvedSequence(report);
+      const { blob, fileName } = await exportInspectionToExcel(resolved);
       showToast('Excel (.xlsx) report exported');
+      autoUploadDownloadedReportToDrive(
+        resolved,
+        blob,
+        fileName,
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'Excel (.xlsx) report'
+      );
     } catch {
       showToast('Could not generate Excel file. Please try again.');
     } finally {
@@ -4467,8 +4673,19 @@ export default function App() {
   const handleExportDocx = async () => {
     setIsExportingDocx(true);
     try {
-      await exportInspectionToDocx(report, exportOptions);
+      const resolved = withResolvedSequence(report);
+      const { blob, fileName } = await exportInspectionToDocx(
+        resolved,
+        exportOptions
+      );
       showToast('Word (.docx) report saved');
+      autoUploadDownloadedReportToDrive(
+        resolved,
+        blob,
+        fileName,
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'Word (.docx) report'
+      );
     } catch {
       showToast('Could not generate Word (.docx) file. Please try again.');
     } finally {
@@ -5407,6 +5624,33 @@ export default function App() {
           />
           <button
             type="button"
+            onClick={() => setIsDriveModalOpen(true)}
+            title="Google Drive Archive — Auto-upload & organize downloaded reports and uploaded photos"
+            className={`inline-flex items-center gap-1.5 px-3 h-9 text-xs font-semibold border rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isDriveConnected
+                ? 'text-emerald-900 bg-emerald-50 border-emerald-300 hover:bg-emerald-100'
+                : 'text-slate-800 bg-white border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            {isUploadingToDrive ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-700" />
+            ) : (
+              <HardDrive
+                className={`w-3.5 h-3.5 ${
+                  isDriveConnected ? 'text-emerald-700' : 'text-slate-600'
+                }`}
+              />
+            )}
+            <span className="hidden sm:inline">
+              {isUploadingToDrive
+                ? 'Drive Syncing…'
+                : isDriveConnected
+                  ? 'Google Drive'
+                  : 'Connect Drive'}
+            </span>
+          </button>
+          <button
+            type="button"
             onClick={() => setIsQrModalOpen(true)}
             title="Public Read-Only Online Report & Graphs QR Code"
             className="inline-flex items-center gap-1.5 px-3 h-9 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0"
@@ -5653,8 +5897,19 @@ export default function App() {
               onDownloadLocalReportPdf={async (entry) => {
                 setIsExporting(true);
                 try {
-                  await exportInspectionToPdf(withResolvedSequence(entry), exportOptions);
+                  const resolved = withResolvedSequence(entry);
+                  const { blob, fileName } = await exportInspectionToPdf(
+                    resolved,
+                    exportOptions
+                  );
                   showToast('PDF downloaded');
+                  autoUploadDownloadedReportToDrive(
+                    resolved,
+                    blob,
+                    fileName,
+                    'application/pdf',
+                    'PDF report'
+                  );
                 } finally {
                   setIsExporting(false);
                 }
@@ -5662,8 +5917,17 @@ export default function App() {
               onDownloadLocalReportExcel={async (entry) => {
                 setIsExportingExcel(true);
                 try {
-                  await exportInspectionToExcel(withResolvedSequence(entry));
+                  const resolved = withResolvedSequence(entry);
+                  const { blob, fileName } =
+                    await exportInspectionToExcel(resolved);
                   showToast('Excel (.xlsx) report downloaded');
+                  autoUploadDownloadedReportToDrive(
+                    resolved,
+                    blob,
+                    fileName,
+                    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    'Excel (.xlsx) report'
+                  );
                 } finally {
                   setIsExportingExcel(false);
                 }
@@ -5671,11 +5935,19 @@ export default function App() {
               onDownloadLocalReportDocx={async (entry) => {
                 setIsExportingDocx(true);
                 try {
-                  await exportInspectionToDocx(
-                    withResolvedSequence(entry),
+                  const resolved = withResolvedSequence(entry);
+                  const { blob, fileName } = await exportInspectionToDocx(
+                    resolved,
                     exportOptions
                   );
                   showToast('Word (.docx) report downloaded');
+                  autoUploadDownloadedReportToDrive(
+                    resolved,
+                    blob,
+                    fileName,
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    'Word (.docx) report'
+                  );
                 } finally {
                   setIsExportingDocx(false);
                 }
@@ -5737,8 +6009,19 @@ export default function App() {
               onDownloadLocalReportPdf={async (entry) => {
                 setIsExporting(true);
                 try {
-                  await exportInspectionToPdf(withResolvedSequence(entry), exportOptions);
+                  const resolved = withResolvedSequence(entry);
+                  const { blob, fileName } = await exportInspectionToPdf(
+                    resolved,
+                    exportOptions
+                  );
                   showToast('PDF downloaded');
+                  autoUploadDownloadedReportToDrive(
+                    resolved,
+                    blob,
+                    fileName,
+                    'application/pdf',
+                    'PDF report'
+                  );
                 } finally {
                   setIsExporting(false);
                 }
@@ -5746,8 +6029,17 @@ export default function App() {
               onDownloadLocalReportExcel={async (entry) => {
                 setIsExportingExcel(true);
                 try {
-                  await exportInspectionToExcel(withResolvedSequence(entry));
+                  const resolved = withResolvedSequence(entry);
+                  const { blob, fileName } =
+                    await exportInspectionToExcel(resolved);
                   showToast('Excel (.xlsx) report downloaded');
+                  autoUploadDownloadedReportToDrive(
+                    resolved,
+                    blob,
+                    fileName,
+                    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                    'Excel (.xlsx) report'
+                  );
                 } finally {
                   setIsExportingExcel(false);
                 }
@@ -5755,11 +6047,19 @@ export default function App() {
               onDownloadLocalReportDocx={async (entry) => {
                 setIsExportingDocx(true);
                 try {
-                  await exportInspectionToDocx(
-                    withResolvedSequence(entry),
+                  const resolved = withResolvedSequence(entry);
+                  const { blob, fileName } = await exportInspectionToDocx(
+                    resolved,
                     exportOptions
                   );
                   showToast('Word (.docx) report downloaded');
+                  autoUploadDownloadedReportToDrive(
+                    resolved,
+                    blob,
+                    fileName,
+                    'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                    'Word (.docx) report'
+                  );
                 } finally {
                   setIsExportingDocx(false);
                 }
@@ -6833,6 +7133,14 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setIsDriveModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 px-4 h-10 text-xs font-semibold text-white bg-emerald-800 hover:bg-emerald-700 rounded-lg transition-colors whitespace-nowrap cursor-pointer"
+                  >
+                    <HardDrive className="w-4 h-4 text-emerald-300" />
+                    Google Drive Sync
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => setIsQrModalOpen(true)}
                     className="inline-flex items-center gap-1.5 px-4 h-10 text-xs font-semibold text-white bg-slate-800 hover:bg-slate-700 rounded-lg transition-colors whitespace-nowrap"
                   >
@@ -6966,6 +7274,17 @@ export default function App() {
           }
         />
       )}
+
+      {/* Google Drive Archive & Auto-Upload Manager Modal */}
+      <GoogleDriveModal
+        isOpen={isDriveModalOpen}
+        onClose={() => setIsDriveModalOpen(false)}
+        report={withResolvedSequence(report)}
+        pdfOptions={exportOptions}
+        autoUploadEnabled={driveAutoUploadEnabled}
+        onToggleAutoUpload={handleToggleDriveAutoUpload}
+        recentAutoUploadNote={recentDriveUploadNote}
+      />
 
       {/* Public Read-Only Online Report & Graphs QR Code Modal */}
       {isQrModalOpen && (

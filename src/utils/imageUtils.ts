@@ -359,16 +359,40 @@ export async function compressImageFile(
   file: File,
   options?: PhotoCompressionOptions
 ): Promise<string> {
+  let fileToProcess = file;
+  const isHeic =
+    (file.type && file.type.toLowerCase().includes('heic')) ||
+    (file.type && file.type.toLowerCase().includes('heif')) ||
+    /\.(heic|heif)$/i.test(file.name || '');
+
+  if (isHeic) {
+    try {
+      const heic2any = (await import('heic2any')).default;
+      const converted = await heic2any({
+        blob: file,
+        toType: 'image/jpeg',
+        quality: 0.9,
+      });
+      const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+      if (jpegBlob) {
+        const newName = (file.name || 'photo.heic').replace(/\.[^/.]+$/, '') + '.jpg';
+        fileToProcess = new File([jpegBlob], newName, { type: 'image/jpeg' });
+      }
+    } catch (err) {
+      console.warn('HEIC conversion failed, trying original file:', err);
+    }
+  }
+
   // Strategy 1: createImageBitmap (handles EXIF orientation natively and avoids blob URL issues)
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
       try {
-        bitmap = await createImageBitmap(file, {
+        bitmap = await createImageBitmap(fileToProcess, {
           imageOrientation: 'from-image',
         });
       } catch {
-        bitmap = await createImageBitmap(file);
+        bitmap = await createImageBitmap(fileToProcess);
       }
       if (bitmap.width > 0 && bitmap.height > 0) {
         return compressDrawableToDataUrl(
@@ -390,7 +414,7 @@ export async function compressImageFile(
   // Strategy 2: ObjectURL + HTMLImageElement (directly scaled onto small canvas)
   let objectUrl: string | null = null;
   try {
-    objectUrl = URL.createObjectURL(file);
+    objectUrl = URL.createObjectURL(fileToProcess);
     const img = await decodeImageElement(objectUrl);
     return compressDrawableToDataUrl(
       img,
@@ -408,7 +432,7 @@ export async function compressImageFile(
 
   // Strategy 3: FileReader data URL + HTMLImageElement fallback
   try {
-    const rawDataUrl = await readFileAsDataUrl(file);
+    const rawDataUrl = await readFileAsDataUrl(fileToProcess);
     const img = await decodeImageElement(rawDataUrl);
     return compressDrawableToDataUrl(
       img,

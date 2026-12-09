@@ -389,8 +389,8 @@ export async function exportInspectionToDocx(
     includeInlineThumbnails: true,
     includeConfidentialWatermark: false,
   },
-  extra?: { blankTemplate?: boolean }
-): Promise<void> {
+  extra?: { blankTemplate?: boolean; skipDownload?: boolean }
+): Promise<{ blob: Blob; fileName: string }> {
   const isBlankTemplate = Boolean(extra?.blankTemplate);
   const docNo = report.meta.documentationNo || FORM_DOCUMENTATION_NO;
   const revNo = report.meta.revisionNo || FORM_REVISION_NO;
@@ -1445,7 +1445,10 @@ export async function exportInspectionToDocx(
     ? `${sanitizeFilePart(docNo, 'IQAF-005')}_Blank_Checklist_Sheet.docx`
     : `${sanitizeFilePart(docNo, 'IQAF-005')}_${sanitizeFilePart(report.meta.storeLocation, 'Store')}_${getInspectionShortYear(report.meta.dateOfInspection)}-${normalizeReportSequence(report.meta.reportSequence)}_${sanitizeFilePart(report.meta.dateOfInspection, 'Inspection')}.docx`;
 
-  triggerBlobDownload(blob, fileName);
+  if (!extra?.skipDownload) {
+    triggerBlobDownload(blob, fileName);
+  }
+  return { blob, fileName };
 }
 
 /**

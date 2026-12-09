@@ -60,8 +60,9 @@ function setFormulaCell(
  * spreadsheet-based auditing, filtering, pivot tables, and CAPA tracking.
  */
 export async function exportInspectionToExcel(
-  report: InspectionReport
-): Promise<void> {
+  report: InspectionReport,
+  extra?: { skipDownload?: boolean }
+): Promise<{ blob: Blob; fileName: string }> {
   const wb = XLSX.utils.book_new();
 
   const docNo = report.meta.documentationNo || FORM_DOCUMENTATION_NO;
@@ -696,19 +697,23 @@ export async function exportInspectionToExcel(
   const blob = new Blob([outBuffer], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
-  const url = URL.createObjectURL(blob);
   const storePart = sanitizeFilePart(report.meta.storeLocation, 'BRANCH');
   const yearPart = getInspectionShortYear(report.meta.dateOfInspection);
   const seqPart = String(normalizeReportSequence(report.meta.reportSequence)).padStart(3, '0');
   const fileName = `INSPLND-${storePart}-${yearPart}-${seqPart}.xlsx`;
 
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  if (!extra?.skipDownload) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  return { blob, fileName };
 }
 
 /**

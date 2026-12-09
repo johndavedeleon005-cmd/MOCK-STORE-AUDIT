@@ -547,7 +547,24 @@ export function ReportPreview({
                       <td className="px-1 py-1.5 text-center tabular-nums">
                         {item.number}
                       </td>
-                      <td className="px-2 py-1.5 text-left">{item.text}</td>
+                      <td className="px-2 py-1.5 text-left">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
+                          <span>{item.text}</span>
+                          {photos.length > 0 && (
+                            <span
+                              className="no-print inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono text-[9.5px] font-semibold tabular-nums shrink-0"
+                              title={`${photos.length} ${
+                                photos.length === 1
+                                  ? 'photo attached'
+                                  : 'photos attached'
+                              }`}
+                            >
+                              <Camera className="w-2.5 h-2.5 text-emerald-700 shrink-0" />
+                              <span>{photos.length}</span>
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td
                         className={`px-1 py-1.5 text-center font-bold ${
                           complied === 'Yes'

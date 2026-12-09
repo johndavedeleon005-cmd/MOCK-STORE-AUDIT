@@ -492,7 +492,7 @@ export function PhotoVaultView({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept="image/*,.heic,.heif,.HEIC,.HEIF"
             multiple
             onChange={handleGalleryUpload}
             className="hidden"

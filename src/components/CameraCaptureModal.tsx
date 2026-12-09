@@ -349,7 +349,7 @@ export function CameraCaptureModal({
         <input
           ref={nativeCameraInputRef}
           type="file"
-          accept="image/*"
+          accept="image/*,.heic,.heif,.HEIC,.HEIF"
           capture="environment"
           onChange={handleNativeCameraFallback}
           className="hidden"

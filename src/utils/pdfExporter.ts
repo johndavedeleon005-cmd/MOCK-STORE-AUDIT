@@ -1358,6 +1358,50 @@ function drawDocumentFooters(
   return totalPages;
 }
 
+export async function buildInspectionPdfBlob(
+  report: InspectionReport,
+  options: PdfExportOptions = {
+    includeSummary: true,
+    includePhotoAppendix: true,
+    includeInlineThumbnails: false,
+    includeConfidentialWatermark: true,
+  },
+  extra?: { blankTemplate?: boolean }
+): Promise<{ blob: Blob; fileName: string }> {
+  const isBlankTemplate = Boolean(extra?.blankTemplate);
+  const doc = new jsPDF({
+    orientation: 'portrait',
+    unit: 'mm',
+    format: 'letter',
+    compress: true,
+  });
+
+  const logoAsset = await loadJiangNanLogoForPdf();
+  const segment = await renderReportIntoPdf(doc, report, options, logoAsset, {
+    blankTemplate: isBlankTemplate,
+    isFirstReport: true,
+  });
+
+  drawDocumentFooters(doc, [segment], {
+    isBlankTemplate,
+    includeConfidentialWatermark: options.includeConfidentialWatermark !== false,
+  });
+
+  const fileName = isBlankTemplate
+    ? `${sanitizeFilePart(segment.docNo, 'IQAF-005')}-Blank-Checklist.pdf`
+    : (() => {
+        const storePart = sanitizeFilePart(report.meta.storeLocation, 'BRANCH');
+        const yearPart = getInspectionShortYear(report.meta.dateOfInspection);
+        const seqPart = String(
+          normalizeReportSequence(report.meta.reportSequence)
+        ).padStart(3, '0');
+        return `INSPLND-${storePart}-${yearPart}-${seqPart}.pdf`;
+      })();
+
+  const blob = doc.output('blob');
+  return { blob, fileName };
+}
+
 export async function exportInspectionToPdf(
   report: InspectionReport,
   options: PdfExportOptions = {
@@ -1367,7 +1411,7 @@ export async function exportInspectionToPdf(
     includeConfidentialWatermark: true,
   },
   extra?: { blankTemplate?: boolean }
-): Promise<void> {
+): Promise<{ blob: Blob; fileName: string }> {
   const isBlankTemplate = Boolean(extra?.blankTemplate);
   const doc = new jsPDF({
     orientation: 'portrait',
@@ -1388,15 +1432,19 @@ export async function exportInspectionToPdf(
   });
 
   if (isBlankTemplate) {
-    doc.save(`${sanitizeFilePart(segment.docNo, 'IQAF-005')}-Blank-Checklist.pdf`);
-    return;
+    const blankFileName = `${sanitizeFilePart(segment.docNo, 'IQAF-005')}-Blank-Checklist.pdf`;
+    const blankBlob = doc.output('blob');
+    doc.save(blankFileName);
+    return { blob: blankBlob, fileName: blankFileName };
   }
 
   const storePart = sanitizeFilePart(report.meta.storeLocation, 'BRANCH');
   const yearPart = getInspectionShortYear(report.meta.dateOfInspection);
   const seqPart = String(normalizeReportSequence(report.meta.reportSequence)).padStart(3, '0');
   const fileName = `INSPLND-${storePart}-${yearPart}-${seqPart}.pdf`;
+  const blob = doc.output('blob');
   doc.save(fileName);
+  return { blob, fileName };
 }
 
 /**
@@ -1412,7 +1460,7 @@ export async function exportMergedReportsToPdf(
     includeConfidentialWatermark: true,
   },
   onProgress?: (current: number, total: number) => void
-): Promise<{ reportCount: number; pageCount: number }> {
+): Promise<{ reportCount: number; pageCount: number; blob?: Blob; fileName?: string }> {
   if (reports.length === 0) {
     return { reportCount: 0, pageCount: 0 };
   }
@@ -1439,6 +1487,7 @@ export async function exportMergedReportsToPdf(
     includeConfidentialWatermark: options.includeConfidentialWatermark !== false,
   });
 
+  let fileName: string;
   if (reports.length === 1) {
     const single = reports[0];
     const storePart = sanitizeFilePart(single.meta.storeLocation, 'BRANCH');
@@ -1446,13 +1495,15 @@ export async function exportMergedReportsToPdf(
     const seqPart = String(
       normalizeReportSequence(single.meta.reportSequence)
     ).padStart(3, '0');
-    doc.save(`INSPLND-${storePart}-${yearPart}-${seqPart}.pdf`);
+    fileName = `INSPLND-${storePart}-${yearPart}-${seqPart}.pdf`;
   } else {
     const todayIso = new Date().toISOString().slice(0, 10);
-    doc.save(`INSPLND-Merged-${reports.length}-Reports-${todayIso}.pdf`);
+    fileName = `INSPLND-Merged-${reports.length}-Reports-${todayIso}.pdf`;
   }
+  const blob = doc.output('blob');
+  doc.save(fileName);
 
-  return { reportCount: reports.length, pageCount: totalPages };
+  return { reportCount: reports.length, pageCount: totalPages, blob, fileName };
 }
 
 /**
