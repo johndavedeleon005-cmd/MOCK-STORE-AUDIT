@@ -258,6 +258,9 @@ function inferCodeFromMessage(message: string): string {
     return 'canceled';
   }
   if (
+    lower.includes('413') ||
+    lower.includes('payload too large') ||
+    lower.includes('entity too large') ||
     lower.includes('600 kb') ||
     lower.includes('920 kb') ||
     lower.includes('storage limits') ||
@@ -349,24 +352,24 @@ function describeFirebaseErrorCode(code: string): {
     case 'client/payload-too-large':
     case 'invalid-argument':
       return {
-        friendlySummary: 'Photo payload rejected',
+        friendlySummary: 'Photo payload too large',
         guidance:
-          'The photo exceeded the 920 KB HD document payload limit or contained an invalid field value. Try switching HD off or re-capturing.',
-        retryable: false,
+          'The photo payload exceeded the upload size limit or contained an invalid field. Switch HD mode off or tap Retry to re-upload a lighter copy.',
+        retryable: true,
       };
     case 'unavailable':
     case 'client/offline':
       return {
         friendlySummary: 'Network unavailable',
         guidance:
-          'Device is offline or Firebase servers could not be reached. The photo is stored locally and will sync when connectivity returns.',
+          'Device is offline or the cloud server could not be reached. The photo is stored locally and will sync when connectivity returns.',
         retryable: true,
       };
     default:
       return {
         friendlySummary: 'Upload failed',
         guidance:
-          'An unexpected Firebase error occurred. Check the error code and attempt log below, then tap Retry.',
+          'An unexpected cloud upload error occurred. Check the error details below, then tap Retry.',
         retryable: true,
       };
   }

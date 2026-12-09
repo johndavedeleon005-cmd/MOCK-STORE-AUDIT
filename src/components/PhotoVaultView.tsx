@@ -39,6 +39,7 @@ import {
   formatTakenTimestamp,
   generatePhotoId,
   isSupportedImageFile,
+  normalizeUploadedPhotoFileName,
 } from '../utils/imageUtils';
 
 interface PhotoVaultViewProps {
@@ -391,7 +392,10 @@ export function PhotoVaultView({
             caption: '',
             capturedAt: taken.iso,
             takenAtSource: taken.source,
-            fileName: file.name || `item-${targetItemNumber}-proof.jpg`,
+            fileName: normalizeUploadedPhotoFileName(
+              file.name,
+              `item-${targetItemNumber}-proof.jpg`
+            ),
           });
         } catch {
           failedCount++;

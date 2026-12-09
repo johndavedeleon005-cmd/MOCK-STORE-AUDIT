@@ -27,6 +27,7 @@ import {
   formatTakenTimestamp,
   generatePhotoId,
   isSupportedImageFile,
+  normalizeUploadedPhotoFileName,
 } from '../utils/imageUtils';
 
 import type { LiveInspectorPresence } from '../utils/realtimeSync';
@@ -125,7 +126,10 @@ export function InspectionItemRow({
             caption: '',
             capturedAt: taken.iso,
             takenAtSource: taken.source,
-            fileName: file.name || `item-${item.number}-proof.jpg`,
+            fileName: normalizeUploadedPhotoFileName(
+              file.name,
+              `item-${item.number}-proof.jpg`
+            ),
           });
         } catch {
           failedCount++;
@@ -138,8 +142,8 @@ export function InspectionItemRow({
       if (failedCount > 0) {
         setProcessError(
           failedCount === 1
-            ? '1 selected file could not be read as an image (try JPG, PNG, or WebP).'
-            : `${failedCount} selected files could not be read as images (try JPG, PNG, or WebP).`
+            ? '1 selected file could not be read as an image (try JPG, PNG, WebP, or HEIC).'
+            : `${failedCount} selected files could not be read as images (try JPG, PNG, WebP, or HEIC).`
         );
       }
     } finally {

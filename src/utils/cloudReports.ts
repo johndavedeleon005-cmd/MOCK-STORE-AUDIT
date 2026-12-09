@@ -48,6 +48,7 @@ import {
   ensureSafePhotoDataUrl,
   ensureSafeSignatureDataUrl,
   MAX_FIRESTORE_PHOTO_DATAURL_CHARS,
+  normalizeUploadedPhotoFileName,
 } from './imageUtils';
 import { resolveCurrentAccountActorName } from './accountAuth';
 import { realtimeSync } from './realtimeSync';
@@ -246,6 +247,79 @@ async function serverFetchSingleReport(reportId: string): Promise<{
   }
 }
 
+interface ServerRequestResult {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  networkError?: boolean;
+  timedOut?: boolean;
+}
+
+function buildServerUploadError(
+  context: string,
+  result: ServerRequestResult
+): Error & { code?: string } {
+  const detail = result.error
+    ? result.error
+    : typeof result.status === 'number'
+      ? `HTTP ${result.status}`
+      : result.timedOut
+        ? 'Request timed out'
+        : 'Connection failed';
+  const err = new Error(`${context} (${detail}).`) as Error & { code?: string };
+  if (result.status === 413) {
+    err.code = 'client/payload-too-large';
+  } else if (result.timedOut || result.status === 504 || result.status === 408) {
+    err.code = 'deadline-exceeded';
+  } else if (
+    result.networkError ||
+    result.status === 502 ||
+    result.status === 503
+  ) {
+    err.code = 'unavailable';
+  } else if (result.status === 401 || result.status === 403) {
+    err.code = 'permission-denied';
+  } else if (result.status === 400) {
+    err.code = 'invalid-argument';
+  } else {
+    err.code = 'unknown';
+  }
+  return err;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 25_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+async function extractHttpErrorText(res: Response): Promise<string> {
+  try {
+    const text = (await res.text()).trim();
+    if (!text) return `HTTP ${res.status}`;
+    if (text.startsWith('{')) {
+      const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+      if (typeof parsed.error === 'string' && parsed.error.trim()) {
+        return `HTTP ${res.status}: ${parsed.error.trim()}`;
+      }
+      if (typeof parsed.message === 'string' && parsed.message.trim()) {
+        return `HTTP ${res.status}: ${parsed.message.trim()}`;
+      }
+    }
+    return `HTTP ${res.status}: ${text.slice(0, 160)}`;
+  } catch {
+    return `HTTP ${res.status}`;
+  }
+}
+
 async function serverUpsertReport(
   reportId: string,
   payload: {
@@ -260,7 +334,9 @@ async function serverUpsertReport(
     sessionId?: string;
     editorName?: string;
   }
-): Promise<{ ok: boolean; syncVersion?: number; updatedAt?: string }> {
+): Promise<
+  ServerRequestResult & { syncVersion?: number; updatedAt?: string }
+> {
   const enriched = {
     ...payload,
     sessionId: payload.sessionId || CLIENT_SESSION_ID,
@@ -272,6 +348,7 @@ async function serverUpsertReport(
     if (ack && ack.ok) {
       return {
         ok: true,
+        status: 200,
         syncVersion: ack.syncVersion,
         updatedAt: ack.updatedAt,
       };
@@ -279,13 +356,14 @@ async function serverUpsertReport(
   }
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `/api/cloud/reports/${encodeURIComponent(reportId)}`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(enriched),
-      }
+      },
+      25_000
     );
     if (res.ok) {
       const json = (await res.json().catch(() => ({}))) as {
@@ -295,15 +373,31 @@ async function serverUpsertReport(
       notifyServerCloudListeners();
       return {
         ok: true,
+        status: res.status,
         syncVersion:
           typeof json.syncVersion === 'number' ? json.syncVersion : undefined,
         updatedAt:
           typeof json.updatedAt === 'string' ? json.updatedAt : undefined,
       };
     }
-    return { ok: false };
-  } catch {
-    return { ok: false };
+    return {
+      ok: false,
+      status: res.status,
+      error: await extractHttpErrorText(res),
+    };
+  } catch (err) {
+    const timedOut =
+      err instanceof DOMException && err.name === 'AbortError';
+    return {
+      ok: false,
+      timedOut,
+      networkError: !timedOut,
+      error: timedOut
+        ? 'Request timed out after 25s'
+        : err instanceof Error && err.message
+          ? err.message
+          : 'Network request failed',
+    };
   }
 }
 
@@ -329,13 +423,13 @@ async function serverUpsertPhotos(
   reportId: string,
   photos: Array<{ id: string; data: Record<string, unknown> }>,
   editorName?: string
-): Promise<boolean> {
-  if (photos.length === 0) return true;
-  const CHUNK_SIZE = 4;
+): Promise<ServerRequestResult> {
+  if (photos.length === 0) return { ok: true, status: 200 };
+  const CHUNK_SIZE = 2;
   try {
     for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
       const chunk = photos.slice(i, i + CHUNK_SIZE);
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `/api/cloud/reports/${encodeURIComponent(reportId)}/photos`,
         {
           method: 'POST',
@@ -345,16 +439,32 @@ async function serverUpsertPhotos(
             sessionId: CLIENT_SESSION_ID,
             editorName: editorName || resolveCurrentAccountActorName(),
           }),
-        }
+        },
+        25_000
       );
       if (!res.ok) {
-        return false;
+        return {
+          ok: false,
+          status: res.status,
+          error: await extractHttpErrorText(res),
+        };
       }
     }
     notifyServerCloudListeners();
-    return true;
-  } catch {
-    return false;
+    return { ok: true, status: 200 };
+  } catch (err) {
+    const timedOut =
+      err instanceof DOMException && err.name === 'AbortError';
+    return {
+      ok: false,
+      timedOut,
+      networkError: !timedOut,
+      error: timedOut
+        ? 'Photo upload timed out after 25s'
+        : err instanceof Error && err.message
+          ? err.message
+          : 'Network request failed',
+    };
   }
 }
 
@@ -387,27 +497,6 @@ async function serverDeletePhotos(
       return true;
     }
     return false;
-  } catch {
-    return false;
-  }
-}
-
-async function serverUpsertVaultPhotos(
-  photos: Array<{ id: string; data: Record<string, unknown> }>
-): Promise<boolean> {
-  if (photos.length === 0) return true;
-  const CHUNK_SIZE = 4;
-  try {
-    for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
-      const chunk = photos.slice(i, i + CHUNK_SIZE);
-      const res = await fetch('/api/cloud/vault-photos', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ photos: chunk }),
-      });
-      if (!res.ok) return false;
-    }
-    return true;
   } catch {
     return false;
   }
@@ -1472,11 +1561,10 @@ export function uploadSinglePhotoImmediatelyOnline(
           }
         }
       } else if (!serverParentSaved) {
-        const err = new Error(
-          'Could not reach the online cloud server to save the parent report. Please check your connection and retry.'
-        ) as Error & { code?: string };
-        err.code = 'unavailable';
-        throw err;
+        throw buildServerUploadError(
+          'Could not save the parent report online',
+          serverParentRes
+        );
       }
       ensuredReportIds.set(cacheKey, resolvedOwnerId);
     }
@@ -1489,14 +1577,18 @@ export function uploadSinglePhotoImmediatelyOnline(
       40
     );
     const fileName = clampString(
-      photo.fileName || `item-${safeItemNumber}.jpg`,
+      normalizeUploadedPhotoFileName(
+        photo.fileName,
+        `item-${safeItemNumber}.jpg`
+      ),
       200
     );
     const caption = clampString(photo.caption, 500);
     const complied = sanitizeComplied(resp.complied);
     const deviation = clampString(resp.deviation, 2000);
 
-    const plainPhotoData: Record<string, unknown> = {
+    let effectiveDataUrl = safeDataUrl;
+    const buildPlainPhotoData = (dataUrl: string): Record<string, unknown> => ({
       ownerId: resolvedOwnerId,
       uploadedByUid: uid,
       reportId: activeReportId,
@@ -1510,19 +1602,47 @@ export function uploadSinglePhotoImmediatelyOnline(
       fileName,
       storeLocation,
       inspectionDate,
-      dataUrl: safeDataUrl,
+      dataUrl,
       capturedAt,
-    };
+    });
 
-    const serverPhotoSaved = await serverUpsertPhotos(
+    let plainPhotoData = buildPlainPhotoData(effectiveDataUrl);
+
+    // Note: POST /api/cloud/reports/:reportId/photos already persists to Cloud SQL
+    // AND mirrors the photo into cloudStore.vaultPhotos, so no duplicate vault POST is needed.
+    let serverPhotoRes = await serverUpsertPhotos(
       activeReportId,
       [{ id: safePhotoId, data: plainPhotoData }],
       actorName
     );
-    // Also mirror a copy to the separate Photo Vault endpoint
-    void serverUpsertVaultPhotos([
-      { id: safePhotoId, data: plainPhotoData },
-    ]);
+
+    // Auto-shrink and retry once if the proxy rejected payload size (413) or dropped a large upload
+    if (
+      !serverPhotoRes.ok &&
+      (serverPhotoRes.status === 413 ||
+        ((serverPhotoRes.networkError || serverPhotoRes.timedOut) &&
+          effectiveDataUrl.length > 320_000))
+    ) {
+      try {
+        const lighterDataUrl = await ensureSafePhotoDataUrl(effectiveDataUrl, {
+          hd: false,
+          maxChars: 320_000,
+        });
+        if (lighterDataUrl && lighterDataUrl.length < effectiveDataUrl.length) {
+          effectiveDataUrl = lighterDataUrl;
+          plainPhotoData = buildPlainPhotoData(effectiveDataUrl);
+          serverPhotoRes = await serverUpsertPhotos(
+            activeReportId,
+            [{ id: safePhotoId, data: plainPhotoData }],
+            actorName
+          );
+        }
+      } catch {
+        // Keep original serverPhotoRes failure details
+      }
+    }
+
+    let serverPhotoSaved = serverPhotoRes.ok;
 
     const colPath = `reports/${activeReportId}/photos`;
     const photoPath = `${colPath}/${safePhotoId}`;
@@ -1538,7 +1658,7 @@ export function uploadSinglePhotoImmediatelyOnline(
       console.info('[PhotoUpload] Writing photo document', {
         photoPath,
         itemNumber: safeItemNumber,
-        payloadChars: safeDataUrl.length,
+        payloadChars: effectiveDataUrl.length,
       });
       try {
         await withFirestoreTimeout(
@@ -1553,15 +1673,18 @@ export function uploadSinglePhotoImmediatelyOnline(
         ) {
           markFirestoreQuotaExhausted();
           if (!serverPhotoSaved) {
-            const retried = await serverUpsertPhotos(activeReportId, [
-              { id: safePhotoId, data: plainPhotoData },
-            ]);
-            if (!retried) {
-              const err = new Error(
-                'Online photo upload failed. Please check your connection and retry.'
-              ) as Error & { code?: string };
-              err.code = 'unavailable';
-              throw err;
+            const retried = await serverUpsertPhotos(
+              activeReportId,
+              [{ id: safePhotoId, data: plainPhotoData }],
+              actorName
+            );
+            serverPhotoRes = retried;
+            serverPhotoSaved = retried.ok;
+            if (!retried.ok) {
+              throw buildServerUploadError(
+                'Online photo upload failed',
+                retried
+              );
             }
           }
         } else {
@@ -1587,15 +1710,14 @@ export function uploadSinglePhotoImmediatelyOnline(
         }
       }
     } else if (!serverPhotoSaved) {
-      const err = new Error(
-        'Could not upload photo to the online cloud database. Please check your connection and retry.'
-      ) as Error & { code?: string };
-      err.code = 'unavailable';
-      throw err;
+      throw buildServerUploadError(
+        'Could not upload photo to the online cloud database',
+        serverPhotoRes
+      );
     }
 
     const liveStats = computeStats(report);
-    await serverUpsertReport(activeReportId, {
+    const statsSyncPromise = serverUpsertReport(activeReportId, {
       data: {
         stats: liveStats,
         lastEditedByUid: uid,
@@ -1607,6 +1729,13 @@ export function uploadSinglePhotoImmediatelyOnline(
       sessionId: CLIENT_SESSION_ID,
       editorName: actorName,
     });
+    if (firestoreQuotaExhausted) {
+      // POST /api/cloud/reports/:reportId/photos already updated photoIds & stats.photoCount;
+      // sync remaining report metadata in the background so photo upload completes promptly.
+      void statsSyncPromise;
+    } else {
+      await statsSyncPromise;
+    }
 
     if (!firestoreQuotaExhausted) {
       try {
@@ -1659,13 +1788,13 @@ export function uploadSinglePhotoImmediatelyOnline(
       caption,
       capturedAt,
       fileName,
-      dataUrl: safeDataUrl,
+      dataUrl: effectiveDataUrl,
     };
 
     return {
       reportId: activeReportId,
       photoId: safePhotoId,
-      safeDataUrl,
+      safeDataUrl: effectiveDataUrl,
       storedRecord,
     };
   });
@@ -1683,9 +1812,11 @@ export function updatePhotoCaptionOnline(
   const safePhotoId = sanitizeId(photoId, 'ph');
   return enqueueReportWrite(safeReportId, async () => {
     const cleanCaption = clampString(caption, 500);
-    const serverSaved = await serverUpsertPhotos(safeReportId, [
-      { id: safePhotoId, data: { caption: cleanCaption } },
-    ]);
+    const serverSaved = (
+      await serverUpsertPhotos(safeReportId, [
+        { id: safePhotoId, data: { caption: cleanCaption } },
+      ])
+    ).ok;
     if (firestoreQuotaExhausted) return;
 
     const photoPath = `reports/${safeReportId}/photos/${safePhotoId}`;
@@ -1724,13 +1855,15 @@ export function updatePhotosCaptionBatchOnline(
   const safeReportId = sanitizeId(reportId, 'insp');
   if (updates.length === 0) return Promise.resolve();
   return enqueueReportWrite(safeReportId, async () => {
-    const serverSaved = await serverUpsertPhotos(
-      safeReportId,
-      updates.map((u) => ({
-        id: sanitizeId(u.photoId, 'ph'),
-        data: { caption: clampString(u.caption, 500) },
-      }))
-    );
+    const serverSaved = (
+      await serverUpsertPhotos(
+        safeReportId,
+        updates.map((u) => ({
+          id: sanitizeId(u.photoId, 'ph'),
+          data: { caption: clampString(u.caption, 500) },
+        }))
+      )
+    ).ok;
     if (firestoreQuotaExhausted) return;
 
     const photosPath = `reports/${safeReportId}/photos`;
@@ -2167,11 +2300,10 @@ export function saveReportOnline(
         }
       }
     } else if (!serverParentSaved) {
-      const err = new Error(
-        'Could not reach the online cloud server to save this report.'
-      ) as Error & { code?: string };
-      err.code = 'unavailable';
-      throw err;
+      throw buildServerUploadError(
+        'Could not save this report online',
+        serverParentRes
+      );
     }
 
     ensuredReportIds.set(cacheKey, expectedOwnerId);
@@ -2269,7 +2401,10 @@ export function saveReportOnline(
             deviation: clampString(resp.deviation, 2000),
             caption: clampString(ph.caption, 500),
             fileName: clampString(
-              ph.fileName || `item-${item.number}.jpg`,
+              normalizeUploadedPhotoFileName(
+                ph.fileName,
+                `item-${item.number}.jpg`
+              ),
               200
             ),
             storeLocation: commonFields.storeLocation,
@@ -2314,22 +2449,21 @@ export function saveReportOnline(
       }
     }
 
-    // Mirror all photos to the server Cloud SQL database and separate Photo Vault in safe chunks
-    let serverPhotosSaved = true;
+    // Mirror all photos to the server Cloud SQL database in safe chunks
+    // (POST /api/cloud/reports/:reportId/photos already archives every photo into vaultPhotos)
+    let serverPhotosRes: ServerRequestResult = { ok: true, status: 200 };
     if (photoWriteOps.length > 0) {
       const batchPayloads = photoWriteOps.map((op) => ({
         id: op.photoId,
         data: op.plainFullData,
       }));
-      serverPhotosSaved = await serverUpsertPhotos(
+      serverPhotosRes = await serverUpsertPhotos(
         safeReportId,
         batchPayloads,
         actorName
       );
-      if (serverPhotosSaved) {
-        void serverUpsertVaultPhotos(batchPayloads);
-      }
     }
+    const serverPhotosSaved = serverPhotosRes.ok;
 
     const failedChunkPhotoIds = new Set<string>();
     let fatalBatchError: unknown = null;
@@ -2342,8 +2476,9 @@ export function saveReportOnline(
             failedPhotoCount += 1;
           }
         }
-        fatalBatchError = new Error(
-          'Could not upload photo batch to the online cloud server.'
+        fatalBatchError = buildServerUploadError(
+          'Could not upload photo batch to the online cloud server',
+          serverPhotosRes
         );
       }
     } else {

@@ -1,12 +1,26 @@
-export const MAX_STANDARD_DATAURL_CHARS = 500_000;
-export const MAX_HD_DATAURL_CHARS = 860_000;
+export const MAX_STANDARD_DATAURL_CHARS = 340_000;
+export const MAX_HD_DATAURL_CHARS = 550_000;
 export const MAX_FIRESTORE_PHOTO_DATAURL_CHARS = 920_000;
 export const HD_UPLOAD_STORAGE_KEY = 'iqaf005_hd_uploads_enabled';
 
 const IMAGE_EXTENSIONS = /\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$/i;
+const HEIC_EXTENSION_REGEX = /\.(heic|heif)$/i;
+
+export function normalizeUploadedPhotoFileName(
+  rawName: string | undefined,
+  fallback: string
+): string {
+  const trimmed = (rawName || '').trim();
+  if (!trimmed) return fallback;
+  if (HEIC_EXTENSION_REGEX.test(trimmed)) {
+    return trimmed.replace(HEIC_EXTENSION_REGEX, '.jpg');
+  }
+  return trimmed;
+}
 
 export interface PhotoCompressionOptions {
   hd?: boolean;
+  maxChars?: number;
 }
 
 export function getHdUploadsPreference(): boolean {
@@ -237,30 +251,29 @@ export function compressDrawableToDataUrl(
   const safeSrcW = Math.max(1, Math.round(srcWidth || 640));
   const safeSrcH = Math.max(1, Math.round(srcHeight || 480));
   const useHd = options?.hd ?? getHdUploadsPreference();
-  const maxChars = useHd ? MAX_HD_DATAURL_CHARS : MAX_STANDARD_DATAURL_CHARS;
+  const maxChars =
+    options?.maxChars ?? (useHd ? MAX_HD_DATAURL_CHARS : MAX_STANDARD_DATAURL_CHARS);
 
   const steps: [number, number][] = useHd
     ? [
-        [1920, 0.9],
-        [1920, 0.84],
-        [1680, 0.84],
+        [1600, 0.84],
         [1600, 0.78],
-        [1440, 0.76],
-        [1280, 0.74],
-        [1080, 0.7],
-        [860, 0.65],
-        [640, 0.58],
+        [1440, 0.78],
+        [1280, 0.76],
+        [1080, 0.72],
+        [900, 0.68],
+        [720, 0.62],
+        [540, 0.56],
         [420, 0.5],
       ]
     : [
-        [1280, 0.8],
-        [960, 0.76],
-        [820, 0.72],
-        [680, 0.65],
-        [540, 0.58],
-        [420, 0.52],
-        [320, 0.48],
-        [260, 0.42],
+        [1280, 0.76],
+        [1024, 0.72],
+        [860, 0.68],
+        [720, 0.62],
+        [560, 0.56],
+        [420, 0.5],
+        [320, 0.45],
       ];
 
   const out = document.createElement('canvas');
@@ -349,50 +362,58 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-/**
- * Compresses an uploaded image file to a crisp, Firestore-safe JPEG data URL
- * (up to 1920px HD / <= 900KB when HD is enabled, or <= 500KB in Standard mode).
- * Uses direct-scaled drawing (never allocates a full 12MP-48MP canvas) with
- * createImageBitmap -> ObjectURL -> FileReader fallback chain for mobile reliability.
- */
-export async function compressImageFile(
-  file: File,
+async function isLikelyHeicFile(file: File): Promise<boolean> {
+  const mime = (file.type || '').toLowerCase();
+  if (mime.includes('heic') || mime.includes('heif')) return true;
+  if (HEIC_EXTENSION_REGEX.test(file.name || '')) return true;
+  try {
+    const header = new Uint8Array(await file.slice(0, 32).arrayBuffer());
+    if (header.length >= 12) {
+      const box = String.fromCharCode(
+        header[4],
+        header[5],
+        header[6],
+        header[7]
+      );
+      if (box === 'ftyp') {
+        const brand = String.fromCharCode(
+          header[8],
+          header[9],
+          header[10],
+          header[11]
+        ).toLowerCase();
+        if (
+          brand === 'heic' ||
+          brand === 'heix' ||
+          brand === 'hevc' ||
+          brand === 'hevx' ||
+          brand === 'mif1' ||
+          brand === 'msf1'
+        ) {
+          return true;
+        }
+      }
+    }
+  } catch {
+    // Ignore header inspection errors
+  }
+  return false;
+}
+
+async function decodeAndCompressBlob(
+  blob: Blob,
   options?: PhotoCompressionOptions
 ): Promise<string> {
-  let fileToProcess = file;
-  const isHeic =
-    (file.type && file.type.toLowerCase().includes('heic')) ||
-    (file.type && file.type.toLowerCase().includes('heif')) ||
-    /\.(heic|heif)$/i.test(file.name || '');
-
-  if (isHeic) {
-    try {
-      const heic2any = (await import('heic2any')).default;
-      const converted = await heic2any({
-        blob: file,
-        toType: 'image/jpeg',
-        quality: 0.9,
-      });
-      const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
-      if (jpegBlob) {
-        const newName = (file.name || 'photo.heic').replace(/\.[^/.]+$/, '') + '.jpg';
-        fileToProcess = new File([jpegBlob], newName, { type: 'image/jpeg' });
-      }
-    } catch (err) {
-      console.warn('HEIC conversion failed, trying original file:', err);
-    }
-  }
-
   // Strategy 1: createImageBitmap (handles EXIF orientation natively and avoids blob URL issues)
   if (typeof createImageBitmap === 'function') {
     let bitmap: ImageBitmap | null = null;
     try {
       try {
-        bitmap = await createImageBitmap(fileToProcess, {
+        bitmap = await createImageBitmap(blob, {
           imageOrientation: 'from-image',
         });
       } catch {
-        bitmap = await createImageBitmap(fileToProcess);
+        bitmap = await createImageBitmap(blob);
       }
       if (bitmap.width > 0 && bitmap.height > 0) {
         return compressDrawableToDataUrl(
@@ -414,7 +435,7 @@ export async function compressImageFile(
   // Strategy 2: ObjectURL + HTMLImageElement (directly scaled onto small canvas)
   let objectUrl: string | null = null;
   try {
-    objectUrl = URL.createObjectURL(fileToProcess);
+    objectUrl = URL.createObjectURL(blob);
     const img = await decodeImageElement(objectUrl);
     return compressDrawableToDataUrl(
       img,
@@ -431,26 +452,89 @@ export async function compressImageFile(
   }
 
   // Strategy 3: FileReader data URL + HTMLImageElement fallback
+  const fileForReader =
+    blob instanceof File
+      ? blob
+      : new File([blob], 'photo.jpg', { type: blob.type || 'image/jpeg' });
+  const rawDataUrl = await readFileAsDataUrl(fileForReader);
+  const img = await decodeImageElement(rawDataUrl);
+  return compressDrawableToDataUrl(
+    img,
+    img.naturalWidth || img.width,
+    img.naturalHeight || img.height,
+    options
+  );
+}
+
+async function convertHeicBlobToJpeg(file: File): Promise<Blob | null> {
   try {
-    const rawDataUrl = await readFileAsDataUrl(fileToProcess);
-    const img = await decodeImageElement(rawDataUrl);
-    return compressDrawableToDataUrl(
-      img,
-      img.naturalWidth || img.width,
-      img.naturalHeight || img.height,
-      options
-    );
-  } catch {
-    throw new Error(
-      'Unsupported or unreadable image format. Please use JPG, PNG, or WebP.'
-    );
+    const mod = (await import('heic2any')) as { default?: unknown };
+    const heic2anyFn = (
+      typeof mod.default === 'function'
+        ? mod.default
+        : typeof (mod.default as { default?: unknown })?.default === 'function'
+          ? (mod.default as { default: unknown }).default
+          : typeof mod === 'function'
+            ? mod
+            : null
+    ) as
+      | ((opts: {
+          blob: Blob;
+          toType?: string;
+          quality?: number;
+        }) => Promise<Blob | Blob[]>)
+      | null;
+
+    if (!heic2anyFn) return null;
+    const converted = await heic2anyFn({
+      blob: file,
+      toType: 'image/jpeg',
+      quality: 0.85,
+    });
+    const jpegBlob = Array.isArray(converted) ? converted[0] : converted;
+    return jpegBlob instanceof Blob ? jpegBlob : null;
+  } catch (err) {
+    console.warn('[HEIC] Conversion fallback notice:', err);
+    return null;
   }
 }
 
 /**
+ * Compresses an uploaded image file (including iOS HEIC/HEIF photos) to a crisp,
+ * cloud-safe JPEG data URL. Tries native browser decoding first (fast hardware HEIC
+ * on iOS/macOS Safari) and automatically falls back to heic2any on Chrome/Edge/Firefox.
+ */
+export async function compressImageFile(
+  file: File,
+  options?: PhotoCompressionOptions
+): Promise<string> {
+  // Fast path: try native browser decode first (instant on Safari/iOS for HEIC and all browsers for JPG/PNG/WebP)
+  try {
+    return await decodeAndCompressBlob(file, options);
+  } catch {
+    // Continue to HEIC conversion if applicable
+  }
+
+  const heicDetected = await isLikelyHeicFile(file);
+  if (heicDetected) {
+    const jpegBlob = await convertHeicBlobToJpeg(file);
+    if (jpegBlob) {
+      try {
+        return await decodeAndCompressBlob(jpegBlob, options);
+      } catch {
+        // Fall through to readable error
+      }
+    }
+  }
+
+  throw new Error(
+    'Unsupported or unreadable image format. Please use JPG, PNG, WebP, or HEIC.'
+  );
+}
+
+/**
  * Ensures any existing data URL (such as a photo from local storage)
- * is a valid JPEG within the Firestore-safe HD limit (<= 900KB by default)
- * without ever truncating base64 or downscaling valid HD photos.
+ * is a valid JPEG within the target limit without ever truncating base64.
  */
 export async function ensureSafePhotoDataUrl(
   dataUrl: string,
@@ -460,7 +544,8 @@ export async function ensureSafePhotoDataUrl(
     throw new Error('Invalid or corrupted image data.');
   }
   const useHd = options?.hd ?? true;
-  const maxChars = useHd ? MAX_HD_DATAURL_CHARS : MAX_STANDARD_DATAURL_CHARS;
+  const maxChars =
+    options?.maxChars ?? (useHd ? MAX_HD_DATAURL_CHARS : MAX_STANDARD_DATAURL_CHARS);
   if (dataUrl.length <= maxChars) {
     return dataUrl;
   }
@@ -469,7 +554,7 @@ export async function ensureSafePhotoDataUrl(
     img,
     img.naturalWidth || img.width,
     img.naturalHeight || img.height,
-    { hd: useHd }
+    { hd: useHd, maxChars }
   );
 }
 

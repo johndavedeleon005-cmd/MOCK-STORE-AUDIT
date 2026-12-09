@@ -16,6 +16,7 @@ import {
   extractPhotoTakenTimestamp,
   formatTakenTimestamp,
   generatePhotoId,
+  normalizeUploadedPhotoFileName,
 } from '../utils/imageUtils';
 
 interface CameraCaptureModalProps {
@@ -191,7 +192,10 @@ export function CameraCaptureModal({
         caption: caption.trim(),
         capturedAt: taken.iso,
         takenAtSource: taken.source,
-        fileName: file.name || `camera-item-${itemNumber}.jpg`,
+        fileName: normalizeUploadedPhotoFileName(
+          file.name,
+          `camera-item-${itemNumber}.jpg`
+        ),
       });
       onClose();
     } catch (err) {

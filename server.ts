@@ -385,6 +385,37 @@ function isNewerRecord(
   return candUpdated >= existUpdated;
 }
 
+async function runSqlWithRetry(
+  label: string,
+  fn: () => Promise<unknown>
+): Promise<void> {
+  try {
+    await fn();
+  } catch (firstErr) {
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    try {
+      await fn();
+    } catch (retryErr) {
+      console.error(`[CloudSQL] ${label} failed after retry:`, retryErr ?? firstErr);
+    }
+  }
+}
+
+async function awaitBounded(
+  tasks: Promise<unknown>[],
+  timeoutMs = 4000
+): Promise<boolean> {
+  if (tasks.length === 0) return true;
+  const all = Promise.allSettled(tasks).then(() => true);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+  });
+  const finishedInTime = await Promise.race([all, timeout]);
+  if (timer) clearTimeout(timer);
+  return finishedInTime;
+}
+
 async function hydrateCloudStoreFromSql(): Promise<void> {
   try {
     const [sqlReports, sqlPhotos, sqlShareLinks] = await Promise.all([
@@ -674,6 +705,7 @@ function applyAuthoritativeReportUpsert(
   changedSignOffKeys: string[];
   sessionId: string;
   editorName: string;
+  sqlPromise: Promise<void>;
 } {
   const incomingData = sanitizePlainObject(body.data);
   const shouldMerge = body.merge !== false;
@@ -946,9 +978,9 @@ function applyAuthoritativeReportUpsert(
 
   broadcastCloudEvent({ type: 'report', reportId, updatedAt: nowIso });
 
-  void sqlUpsertInspectionReport(reportId, merged).catch((err) => {
-    console.error('Failed to persist report to Cloud SQL:', err);
-  });
+  const sqlPromise = runSqlWithRetry(`upsert report ${reportId}`, () =>
+    sqlUpsertInspectionReport(reportId, merged)
+  );
 
   return {
     merged,
@@ -959,6 +991,7 @@ function applyAuthoritativeReportUpsert(
     changedSignOffKeys,
     sessionId: resolvedSessionId,
     editorName,
+    sqlPromise,
   };
 }
 
@@ -1166,7 +1199,7 @@ async function startServer() {
     });
   });
 
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
@@ -1453,11 +1486,7 @@ async function startServer() {
     }
 
     const result = applyAuthoritativeReportUpsert(reportId, body);
-    try {
-      await sqlUpsertInspectionReport(reportId, result.merged);
-    } catch (err) {
-      console.error('Cloud SQL report upsert warning:', err);
-    }
+    await awaitBounded([result.sqlPromise], 4000);
 
     res.json({
       ok: true,
@@ -1577,10 +1606,8 @@ async function startServer() {
 
       addedPhotoIds.push(photoId);
       sqlTasks.push(
-        sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord).catch(
-          (err) => {
-            console.error('Failed to upsert photo to Cloud SQL:', err);
-          }
+        runSqlWithRetry(`upsert photo ${photoId}`, () =>
+          sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord)
         )
       );
     }
@@ -1607,16 +1634,13 @@ async function startServer() {
       };
       rep.updatedAt = nowIso;
       sqlTasks.push(
-        sqlUpsertInspectionReport(reportId, rep).catch((err) => {
-          console.error(
-            'Failed to update report photoIds in Cloud SQL:',
-            err
-          );
-        })
+        runSqlWithRetry(`update report photoIds ${reportId}`, () =>
+          sqlUpsertInspectionReport(reportId, rep)
+        )
       );
     }
 
-    await Promise.all(sqlTasks);
+    await awaitBounded(sqlTasks, 4000);
     schedulePersistCloudStore();
     const addedPhotosPayload = addedPhotoIds.map((pid) => ({
       id: pid,
@@ -1674,9 +1698,9 @@ async function startServer() {
         delete reportPhotos[pid];
       }
       sqlTasks.push(
-        sqlDeleteInspectionPhoto(reportId, pid).catch((err) => {
-          console.error('Failed to delete photo from Cloud SQL:', err);
-        })
+        runSqlWithRetry(`delete photo ${pid}`, () =>
+          sqlDeleteInspectionPhoto(reportId, pid)
+        )
       );
     }
 
@@ -1684,9 +1708,9 @@ async function startServer() {
       for (const pid of validIds) {
         delete cloudStore.vaultPhotos[pid];
         sqlTasks.push(
-          sqlDeleteInspectionPhotoByPhotoId(pid).catch((err) => {
-            console.error('Failed to delete vault photo from Cloud SQL:', err);
-          })
+          runSqlWithRetry(`delete vault photo ${pid}`, () =>
+            sqlDeleteInspectionPhotoByPhotoId(pid)
+          )
         );
       }
     }
@@ -1714,16 +1738,13 @@ async function startServer() {
       };
       rep.updatedAt = nowIso;
       sqlTasks.push(
-        sqlUpsertInspectionReport(reportId, rep).catch((err) => {
-          console.error(
-            'Failed to update report after photo delete in Cloud SQL:',
-            err
-          );
-        })
+        runSqlWithRetry(`update report after photo delete ${reportId}`, () =>
+          sqlUpsertInspectionReport(reportId, rep)
+        )
       );
     }
 
-    await Promise.all(sqlTasks);
+    await awaitBounded(sqlTasks, 4000);
     schedulePersistCloudStore();
     const reqSessionId =
       typeof body?.sessionId === 'string' ? body.sessionId : '';
@@ -1881,13 +1902,13 @@ async function startServer() {
           ? nextRecord.reportId
           : 'vault';
       sqlTasks.push(
-        sqlUpsertInspectionPhoto(repId, photoId, nextRecord).catch((err) => {
-          console.error('Failed to upsert vault photo to Cloud SQL:', err);
-        })
+        runSqlWithRetry(`upsert vault photo ${photoId}`, () =>
+          sqlUpsertInspectionPhoto(repId, photoId, nextRecord)
+        )
       );
       count++;
     }
-    await Promise.all(sqlTasks);
+    await awaitBounded(sqlTasks, 4000);
     schedulePersistCloudStore();
     broadcastCloudEvent({ type: 'vault', updatedAt: nowIso });
     res.json({ ok: true, count });
@@ -1901,12 +1922,12 @@ async function startServer() {
     for (const pid of validIds) {
       delete cloudStore.vaultPhotos[pid];
       sqlTasks.push(
-        sqlDeleteInspectionPhotoByPhotoId(pid).catch((err) => {
-          console.error('Failed to delete vault photo from Cloud SQL:', err);
-        })
+        runSqlWithRetry(`delete vault photo ${pid}`, () =>
+          sqlDeleteInspectionPhotoByPhotoId(pid)
+        )
       );
     }
-    await Promise.all(sqlTasks);
+    await awaitBounded(sqlTasks, 4000);
     schedulePersistCloudStore();
     broadcastCloudEvent({
       type: 'vault',
