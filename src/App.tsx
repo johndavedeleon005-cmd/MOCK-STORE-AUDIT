@@ -1315,11 +1315,44 @@ export default function App() {
             )
               .then((fresh) => {
                 if (!fresh || reportRef.current.id !== report.id) return;
-                const { merged: withPhotos } = applyRemoteRawDataToReport(
+                const currentSnap = reportRef.current;
+                const { merged: withRemote } = applyRemoteRawDataToReport(
                   fresh.report,
                   rawData,
                   dirtyFieldsRef.current
                 );
+                // Preserve any in-flight local / uploading / error photos so live sync never drops them
+                const mergedResponses = { ...withRemote.responses };
+                for (const [numStr, currResp] of Object.entries(
+                  currentSnap.responses
+                )) {
+                  const itemNum = Number(numStr);
+                  const unsyncedLocal = currResp.photos.filter(
+                    (ph) =>
+                      ph.uploadState === 'uploading' ||
+                      ph.uploadState === 'local' ||
+                      ph.uploadState === 'error'
+                  );
+                  if (unsyncedLocal.length === 0) continue;
+                  const targetResp =
+                    mergedResponses[itemNum] ?? createEmptyResponse();
+                  const existingIds = new Set(
+                    targetResp.photos.map((p) => p.id)
+                  );
+                  const missingLocal = unsyncedLocal.filter(
+                    (p) => !existingIds.has(p.id)
+                  );
+                  if (missingLocal.length > 0) {
+                    mergedResponses[itemNum] = {
+                      ...targetResp,
+                      photos: [...targetResp.photos, ...missingLocal],
+                    };
+                  }
+                }
+                const withPhotos: InspectionReport = {
+                  ...withRemote,
+                  responses: mergedResponses,
+                };
                 reportRef.current = withPhotos;
                 setReport(withPhotos);
               })

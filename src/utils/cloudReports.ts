@@ -24,7 +24,13 @@ import {
   createEmptyResponse,
   normalizeReportSequence,
 } from '../data/checklistData';
-import { OperationType, auth, db, handleFirestoreError } from '../firebase';
+import {
+  OperationType,
+  auth,
+  db,
+  handleFirestoreError,
+  isFirestoreEnabled,
+} from '../firebase';
 import type {
   ChecklistHistoryEntry,
   ComplianceStatus,
@@ -101,8 +107,8 @@ const reportWriteQueues = new Map<string, Promise<unknown>>();
 // Cache of `${uid}:${reportId}` -> confirmed server ownerId for reports verified to exist online
 const ensuredReportIds = new Map<string, string>();
 
-// Session circuit-breaker when Firebase Spark free-tier daily quota is exhausted
-let firestoreQuotaExhausted = false;
+// Session circuit-breaker when Firestore is not provisioned, unreachable, or Spark quota is exhausted
+let firestoreQuotaExhausted = !isFirestoreEnabled;
 const serverCloudListeners = new Set<() => void>();
 
 export const CLIENT_SESSION_ID = `sess-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -158,11 +164,28 @@ export function isQuotaExceededError(error: unknown): boolean {
   );
 }
 
+function isFirestoreUnavailableError(error: unknown): boolean {
+  if (isQuotaExceededError(error)) return true;
+  const code = String((error as { code?: unknown })?.code ?? '').toLowerCase();
+  const msg = (
+    error instanceof Error ? error.message : String(error)
+  ).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'failed-precondition' ||
+    code === 'not-found' ||
+    msg.includes('client is offline') ||
+    msg.includes('does not exist') ||
+    msg.includes('deadline-exceeded')
+  );
+}
+
 function markFirestoreQuotaExhausted(): void {
   if (!firestoreQuotaExhausted) {
     firestoreQuotaExhausted = true;
     console.info(
-      '[CloudSync] Firestore daily quota reached — switched online sync to server cloud database (/api/cloud).'
+      '[CloudSync] Switched online sync exclusively to server Cloud SQL database (/api/cloud).'
     );
   }
   notifyServerCloudListeners();
@@ -308,24 +331,28 @@ async function serverUpsertPhotos(
   editorName?: string
 ): Promise<boolean> {
   if (photos.length === 0) return true;
+  const CHUNK_SIZE = 4;
   try {
-    const res = await fetch(
-      `/api/cloud/reports/${encodeURIComponent(reportId)}/photos`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          photos,
-          sessionId: CLIENT_SESSION_ID,
-          editorName: editorName || resolveCurrentAccountActorName(),
-        }),
+    for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
+      const chunk = photos.slice(i, i + CHUNK_SIZE);
+      const res = await fetch(
+        `/api/cloud/reports/${encodeURIComponent(reportId)}/photos`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            photos: chunk,
+            sessionId: CLIENT_SESSION_ID,
+            editorName: editorName || resolveCurrentAccountActorName(),
+          }),
+        }
+      );
+      if (!res.ok) {
+        return false;
       }
-    );
-    if (res.ok) {
-      notifyServerCloudListeners();
-      return true;
     }
-    return false;
+    notifyServerCloudListeners();
+    return true;
   } catch {
     return false;
   }
@@ -369,13 +396,18 @@ async function serverUpsertVaultPhotos(
   photos: Array<{ id: string; data: Record<string, unknown> }>
 ): Promise<boolean> {
   if (photos.length === 0) return true;
+  const CHUNK_SIZE = 4;
   try {
-    const res = await fetch('/api/cloud/vault-photos', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ photos }),
-    });
-    return res.ok;
+    for (let i = 0; i < photos.length; i += CHUNK_SIZE) {
+      const chunk = photos.slice(i, i + CHUNK_SIZE);
+      const res = await fetch('/api/cloud/vault-photos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ photos: chunk }),
+      });
+      if (!res.ok) return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -1409,22 +1441,27 @@ export function uploadSinglePhotoImmediatelyOnline(
         try {
           await withFirestoreTimeout(
             setDoc(targetRef, buildParentMergePayload(), { merge: true }),
-            25000,
+            12000,
             'Parent report save'
           );
         } catch (err) {
-          if (isQuotaExceededError(err)) {
+          if (isFirestoreUnavailableError(err) && serverParentSaved) {
+            markFirestoreQuotaExhausted();
+          } else if (isQuotaExceededError(err)) {
             markFirestoreQuotaExhausted();
           } else if (isPermissionDeniedError(err)) {
             await refreshAuthTokenSafely();
             try {
               await withFirestoreTimeout(
                 setDoc(targetRef, buildParentMergePayload(), { merge: true }),
-                25000,
+                12000,
                 'Parent report save retry'
               );
             } catch (retryErr) {
-              if (isQuotaExceededError(retryErr)) {
+              if (
+                isQuotaExceededError(retryErr) ||
+                (isFirestoreUnavailableError(retryErr) && serverParentSaved)
+              ) {
                 markFirestoreQuotaExhausted();
               } else if (!serverParentSaved) {
                 handleFirestoreError(retryErr, OperationType.WRITE, reportPath);
@@ -1434,6 +1471,12 @@ export function uploadSinglePhotoImmediatelyOnline(
             handleFirestoreError(err, OperationType.WRITE, reportPath);
           }
         }
+      } else if (!serverParentSaved) {
+        const err = new Error(
+          'Could not reach the online cloud server to save the parent report. Please check your connection and retry.'
+        ) as Error & { code?: string };
+        err.code = 'unavailable';
+        throw err;
       }
       ensuredReportIds.set(cacheKey, resolvedOwnerId);
     }
@@ -1476,7 +1519,7 @@ export function uploadSinglePhotoImmediatelyOnline(
       [{ id: safePhotoId, data: plainPhotoData }],
       actorName
     );
-    // Also upload a separate copy to the online Photo Vault so accidental checklist deletions never lose it
+    // Also mirror a copy to the separate Photo Vault endpoint
     void serverUpsertVaultPhotos([
       { id: safePhotoId, data: plainPhotoData },
     ]);
@@ -1500,16 +1543,26 @@ export function uploadSinglePhotoImmediatelyOnline(
       try {
         await withFirestoreTimeout(
           setDoc(photoRef, buildPhotoPayload(), { merge: true }),
-          25000,
+          12000,
           'Photo upload'
         );
       } catch (firstErr) {
-        if (isQuotaExceededError(firstErr)) {
+        if (
+          isQuotaExceededError(firstErr) ||
+          (isFirestoreUnavailableError(firstErr) && serverPhotoSaved)
+        ) {
           markFirestoreQuotaExhausted();
           if (!serverPhotoSaved) {
-            await serverUpsertPhotos(activeReportId, [
+            const retried = await serverUpsertPhotos(activeReportId, [
               { id: safePhotoId, data: plainPhotoData },
             ]);
+            if (!retried) {
+              const err = new Error(
+                'Online photo upload failed. Please check your connection and retry.'
+              ) as Error & { code?: string };
+              err.code = 'unavailable';
+              throw err;
+            }
           }
         } else {
           if (isPermissionDeniedError(firstErr)) {
@@ -1518,11 +1571,14 @@ export function uploadSinglePhotoImmediatelyOnline(
           try {
             await withFirestoreTimeout(
               setDoc(photoRef, buildPhotoPayload(), { merge: true }),
-              25000,
+              12000,
               'Photo upload retry'
             );
           } catch (retryErr) {
-            if (isQuotaExceededError(retryErr)) {
+            if (
+              isQuotaExceededError(retryErr) ||
+              (isFirestoreUnavailableError(retryErr) && serverPhotoSaved)
+            ) {
               markFirestoreQuotaExhausted();
             } else if (!serverPhotoSaved) {
               handleFirestoreError(retryErr, OperationType.WRITE, photoPath);
@@ -1530,6 +1586,12 @@ export function uploadSinglePhotoImmediatelyOnline(
           }
         }
       }
+    } else if (!serverPhotoSaved) {
+      const err = new Error(
+        'Could not upload photo to the online cloud database. Please check your connection and retry.'
+      ) as Error & { code?: string };
+      err.code = 'unavailable';
+      throw err;
     }
 
     const liveStats = computeStats(report);
@@ -1933,11 +1995,14 @@ export function autosaveReportDocumentOnline(
       try {
         await withFirestoreTimeout(
           setDoc(activeReportRef, firestorePayloadWithMeta, { merge: true }),
-          25000,
+          12000,
           'Autosave report'
         );
       } catch (error) {
-        if (isQuotaExceededError(error)) {
+        if (
+          isQuotaExceededError(error) ||
+          (isFirestoreUnavailableError(error) && serverSaved)
+        ) {
           markFirestoreQuotaExhausted();
         } else {
           if (isPermissionDeniedError(error)) {
@@ -1957,11 +2022,14 @@ export function autosaveReportDocumentOnline(
                   merge: true,
                 }
               ),
-              25000,
+              12000,
               'Autosave report retry'
             );
           } catch (retryErr) {
-            if (isQuotaExceededError(retryErr)) {
+            if (
+              isQuotaExceededError(retryErr) ||
+              (isFirestoreUnavailableError(retryErr) && serverSaved)
+            ) {
               markFirestoreQuotaExhausted();
             } else if (!serverSaved) {
               handleFirestoreError(
@@ -1973,6 +2041,12 @@ export function autosaveReportDocumentOnline(
           }
         }
       }
+    } else if (!serverSaved) {
+      const err = new Error(
+        'Could not reach the online cloud server for autosave.'
+      ) as Error & { code?: string };
+      err.code = 'unavailable';
+      throw err;
     }
 
     ensuredReportIds.set(cacheKey, uid);
@@ -2057,11 +2131,14 @@ export function saveReportOnline(
       try {
         await withFirestoreTimeout(
           setDoc(activeReportRef, buildParentPayload(), { merge: true }),
-          25000,
+          12000,
           'Save report'
         );
       } catch (error) {
-        if (isQuotaExceededError(error)) {
+        if (
+          isQuotaExceededError(error) ||
+          (isFirestoreUnavailableError(error) && serverParentSaved)
+        ) {
           markFirestoreQuotaExhausted();
         } else {
           if (isPermissionDeniedError(error)) {
@@ -2070,11 +2147,14 @@ export function saveReportOnline(
           try {
             await withFirestoreTimeout(
               setDoc(activeReportRef, buildParentPayload(), { merge: true }),
-              25000,
+              12000,
               'Save report retry'
             );
           } catch (retryErr) {
-            if (isQuotaExceededError(retryErr)) {
+            if (
+              isQuotaExceededError(retryErr) ||
+              (isFirestoreUnavailableError(retryErr) && serverParentSaved)
+            ) {
               markFirestoreQuotaExhausted();
             } else if (!serverParentSaved) {
               handleFirestoreError(
@@ -2086,6 +2166,12 @@ export function saveReportOnline(
           }
         }
       }
+    } else if (!serverParentSaved) {
+      const err = new Error(
+        'Could not reach the online cloud server to save this report.'
+      ) as Error & { code?: string };
+      err.code = 'unavailable';
+      throw err;
     }
 
     ensuredReportIds.set(cacheKey, expectedOwnerId);
@@ -2228,20 +2314,39 @@ export function saveReportOnline(
       }
     }
 
-    // Mirror all photos to the server cloud database and separate Photo Vault in batches
+    // Mirror all photos to the server Cloud SQL database and separate Photo Vault in safe chunks
+    let serverPhotosSaved = true;
     if (photoWriteOps.length > 0) {
       const batchPayloads = photoWriteOps.map((op) => ({
         id: op.photoId,
         data: op.plainFullData,
       }));
-      await serverUpsertPhotos(safeReportId, batchPayloads);
-      void serverUpsertVaultPhotos(batchPayloads);
+      serverPhotosSaved = await serverUpsertPhotos(
+        safeReportId,
+        batchPayloads,
+        actorName
+      );
+      if (serverPhotosSaved) {
+        void serverUpsertVaultPhotos(batchPayloads);
+      }
     }
 
     const failedChunkPhotoIds = new Set<string>();
     let fatalBatchError: unknown = null;
 
-    if (!firestoreQuotaExhausted) {
+    if (firestoreQuotaExhausted) {
+      if (!serverPhotosSaved) {
+        for (const op of photoWriteOps) {
+          if (op.needsFullUpload) {
+            failedChunkPhotoIds.add(op.photoId);
+            failedPhotoCount += 1;
+          }
+        }
+        fatalBatchError = new Error(
+          'Could not upload photo batch to the online cloud server.'
+        );
+      }
+    } else {
       // 1) Upload any unsynced photos (with full base64 dataUrl) in small chunks of 3
       const fullUploads = photoWriteOps.filter((op) => op.needsFullUpload);
       const FULL_CHUNK_SIZE = 3;
@@ -2255,11 +2360,14 @@ export function saveReportOnline(
         try {
           await withFirestoreTimeout(
             batch.commit(),
-            25000,
+            12000,
             'Batch photo upload'
           );
         } catch (batchErr) {
-          if (isQuotaExceededError(batchErr)) {
+          if (
+            isQuotaExceededError(batchErr) ||
+            (isFirestoreUnavailableError(batchErr) && serverPhotosSaved)
+          ) {
             markFirestoreQuotaExhausted();
             break;
           }
@@ -2267,17 +2375,22 @@ export function saveReportOnline(
             try {
               await withFirestoreTimeout(
                 setDoc(op.ref, op.fullData, { merge: true }),
-                25000,
+                12000,
                 'Single photo upload'
               );
             } catch (singleErr) {
-              if (isQuotaExceededError(singleErr)) {
+              if (
+                isQuotaExceededError(singleErr) ||
+                (isFirestoreUnavailableError(singleErr) && serverPhotosSaved)
+              ) {
                 markFirestoreQuotaExhausted();
                 break;
               }
-              failedChunkPhotoIds.add(op.photoId);
-              failedPhotoCount += 1;
-              fatalBatchError = singleErr;
+              if (!serverPhotosSaved) {
+                failedChunkPhotoIds.add(op.photoId);
+                failedPhotoCount += 1;
+                fatalBatchError = singleErr;
+              }
             }
           }
         }
@@ -2296,11 +2409,14 @@ export function saveReportOnline(
         try {
           await withFirestoreTimeout(
             batch.commit(),
-            15000,
+            12000,
             'Photo metadata update'
           );
         } catch (metaErr) {
-          if (isQuotaExceededError(metaErr)) {
+          if (
+            isQuotaExceededError(metaErr) ||
+            (isFirestoreUnavailableError(metaErr) && serverPhotosSaved)
+          ) {
             markFirestoreQuotaExhausted();
             break;
           }

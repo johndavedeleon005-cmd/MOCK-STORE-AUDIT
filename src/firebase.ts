@@ -59,6 +59,11 @@ const config = firebaseConfig as typeof firebaseConfig & {
   firestoreDatabaseId?: string;
 };
 
+export const isFirestoreEnabled = Boolean(
+  typeof config.firestoreDatabaseId === 'string' &&
+    config.firestoreDatabaseId.trim().length > 0
+);
+
 const app = initializeApp(config);
 export const db = (() => {
   try {

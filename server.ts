@@ -12,11 +12,15 @@ import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import { getOrCreateUser } from './src/db/users.ts';
 import {
   sqlDeleteInspectionPhoto,
+  sqlDeleteInspectionPhotoByPhotoId,
   sqlDeleteInspectionReport,
   sqlDeleteShareLink,
+  sqlGetAllInspectionPhotos,
   sqlGetAllInspectionReports,
+  sqlGetAllShareLinks,
   sqlGetHistoryEntriesByReportId,
   sqlGetInspectionPhotosByReportId,
+  sqlGetInspectionPhotosByReportIds,
   sqlGetInspectionReportById,
   sqlGetShareLinkById,
   sqlUpsertHistoryEntry,
@@ -363,6 +367,92 @@ function loadCloudStore(): ServerCloudStore {
 const cloudStore: ServerCloudStore = loadCloudStore();
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 const sseClients = new Set<express.Response>();
+
+function isNewerRecord(
+  candidate: Record<string, unknown>,
+  existing: Record<string, unknown> | undefined
+): boolean {
+  if (!existing) return true;
+  const candVer =
+    typeof candidate.syncVersion === 'number' ? candidate.syncVersion : 0;
+  const existVer =
+    typeof existing.syncVersion === 'number' ? existing.syncVersion : 0;
+  if (candVer !== existVer) return candVer > existVer;
+  const candUpdated =
+    typeof candidate.updatedAt === 'string' ? candidate.updatedAt : '';
+  const existUpdated =
+    typeof existing.updatedAt === 'string' ? existing.updatedAt : '';
+  return candUpdated >= existUpdated;
+}
+
+async function hydrateCloudStoreFromSql(): Promise<void> {
+  try {
+    const [sqlReports, sqlPhotos, sqlShareLinks] = await Promise.all([
+      sqlGetAllInspectionReports(),
+      sqlGetAllInspectionPhotos(),
+      sqlGetAllShareLinks(),
+    ]);
+    for (const item of sqlReports) {
+      const existing = Object.prototype.hasOwnProperty.call(
+        cloudStore.reports,
+        item.id
+      )
+        ? cloudStore.reports[item.id]
+        : undefined;
+      if (isNewerRecord(item.data, existing)) {
+        cloudStore.reports[item.id] = item.data;
+      }
+    }
+    for (const ph of sqlPhotos) {
+      if (ph.reportId && ph.reportId !== 'vault') {
+        if (!Object.prototype.hasOwnProperty.call(cloudStore.photos, ph.reportId)) {
+          cloudStore.photos[ph.reportId] = {};
+        }
+        const existingPhoto = cloudStore.photos[ph.reportId][ph.id];
+        if (isNewerRecord(ph.data, existingPhoto)) {
+          cloudStore.photos[ph.reportId][ph.id] = ph.data;
+        }
+      }
+      const existingVault = cloudStore.vaultPhotos[ph.id];
+      if (isNewerRecord(ph.data, existingVault)) {
+        cloudStore.vaultPhotos[ph.id] = {
+          ...ph.data,
+          reportId: ph.data.reportId || ph.reportId || 'vault',
+        };
+      }
+    }
+    // Reconcile report photoIds & stats.photoCount with hydrated photos
+    for (const [reportId, photosMap] of Object.entries(cloudStore.photos)) {
+      const rep = cloudStore.reports[reportId];
+      if (!rep) continue;
+      const existingIds = Array.isArray(rep.photoIds)
+        ? (rep.photoIds as unknown[]).filter(isValidEntityId)
+        : [];
+      const mergedIds = Array.from(
+        new Set([...existingIds, ...Object.keys(photosMap)])
+      ).slice(0, 250);
+      rep.photoIds = mergedIds;
+      const prevStats =
+        rep.stats && typeof rep.stats === 'object'
+          ? (rep.stats as Record<string, unknown>)
+          : {};
+      rep.stats = {
+        ...prevStats,
+        photoCount: Math.max(mergedIds.length, Object.keys(photosMap).length),
+      };
+    }
+    for (const link of sqlShareLinks) {
+      if (!Object.prototype.hasOwnProperty.call(cloudStore.shareLinks, link.shareId)) {
+        cloudStore.shareLinks[link.shareId] = link.data;
+      }
+    }
+    if (sqlReports.length > 0 || sqlPhotos.length > 0) {
+      schedulePersistCloudStore();
+    }
+  } catch (err) {
+    console.warn('[CloudStore] Startup Cloud SQL hydration notice:', err);
+  }
+}
 
 const INSPECTOR_COLORS = [
   '#059669', // emerald
@@ -1271,7 +1361,13 @@ async function startServer() {
     try {
       const sqlList = await sqlGetAllInspectionReports();
       for (const item of sqlList) {
-        if (!Object.prototype.hasOwnProperty.call(cloudStore.reports, item.id)) {
+        const existing = Object.prototype.hasOwnProperty.call(
+          cloudStore.reports,
+          item.id
+        )
+          ? cloudStore.reports[item.id]
+          : undefined;
+        if (isNewerRecord(item.data, existing)) {
           cloudStore.reports[item.id] = item.data;
         }
       }
@@ -1299,16 +1395,14 @@ async function startServer() {
       ? cloudStore.reports[reportId]
       : null;
 
-    if (!reportData) {
-      try {
-        const fromSql = await sqlGetInspectionReportById(reportId);
-        if (fromSql) {
-          cloudStore.reports[reportId] = fromSql;
-          reportData = fromSql;
-        }
-      } catch (err) {
-        console.error('Cloud SQL single report lookup fallback:', err);
+    try {
+      const fromSql = await sqlGetInspectionReportById(reportId);
+      if (fromSql && isNewerRecord(fromSql, reportData ?? undefined)) {
+        cloudStore.reports[reportId] = fromSql;
+        reportData = fromSql;
       }
+    } catch (err) {
+      console.error('Cloud SQL single report lookup fallback:', err);
     }
 
     if (!reportData) {
@@ -1316,27 +1410,20 @@ async function startServer() {
       return;
     }
 
-    let reportPhotosMap = Object.prototype.hasOwnProperty.call(
-      cloudStore.photos,
-      reportId
-    )
-      ? cloudStore.photos[reportId]
-      : {};
+    if (!Object.prototype.hasOwnProperty.call(cloudStore.photos, reportId)) {
+      cloudStore.photos[reportId] = {};
+    }
+    const reportPhotosMap = cloudStore.photos[reportId];
 
-    if (Object.keys(reportPhotosMap).length === 0) {
-      try {
-        const sqlPhotos = await sqlGetInspectionPhotosByReportId(reportId);
-        if (sqlPhotos.length > 0) {
-          const map: Record<string, Record<string, unknown>> = {};
-          for (const p of sqlPhotos) {
-            map[p.id] = p.data;
-          }
-          cloudStore.photos[reportId] = map;
-          reportPhotosMap = map;
+    try {
+      const sqlPhotos = await sqlGetInspectionPhotosByReportId(reportId);
+      for (const p of sqlPhotos) {
+        if (isNewerRecord(p.data, reportPhotosMap[p.id])) {
+          reportPhotosMap[p.id] = p.data;
         }
-      } catch (err) {
-        console.error('Cloud SQL photos lookup fallback:', err);
       }
+    } catch (err) {
+      console.error('Cloud SQL photos lookup fallback:', err);
     }
 
     const photos = Object.entries(reportPhotosMap).map(([id, data]) => ({
@@ -1352,7 +1439,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/cloud/reports/:reportId', (req, res) => {
+  app.post('/api/cloud/reports/:reportId', async (req, res) => {
     const { reportId } = req.params;
     if (!isValidEntityId(reportId)) {
       res.status(400).json({ error: 'Invalid report ID.' });
@@ -1366,6 +1453,11 @@ async function startServer() {
     }
 
     const result = applyAuthoritativeReportUpsert(reportId, body);
+    try {
+      await sqlUpsertInspectionReport(reportId, result.merged);
+    } catch (err) {
+      console.error('Cloud SQL report upsert warning:', err);
+    }
 
     res.json({
       ok: true,
@@ -1419,7 +1511,7 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.post('/api/cloud/reports/:reportId/photos', (req, res) => {
+  app.post('/api/cloud/reports/:reportId/photos', async (req, res) => {
     const { reportId } = req.params;
     if (!isValidEntityId(reportId)) {
       res.status(400).json({ error: 'Invalid report ID.' });
@@ -1438,6 +1530,7 @@ async function startServer() {
     const reportPhotos = cloudStore.photos[reportId];
     const nowIso = new Date().toISOString();
     const addedPhotoIds: string[] = [];
+    const sqlTasks: Promise<unknown>[] = [];
 
     for (const rawEntry of body.photos.slice(0, 250)) {
       if (!rawEntry || typeof rawEntry !== 'object') continue;
@@ -1483,10 +1576,12 @@ async function startServer() {
           };
 
       addedPhotoIds.push(photoId);
-      void sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord).catch(
-        (err) => {
-          console.error('Failed to upsert photo to Cloud SQL:', err);
-        }
+      sqlTasks.push(
+        sqlUpsertInspectionPhoto(reportId, photoId, nextPhotoRecord).catch(
+          (err) => {
+            console.error('Failed to upsert photo to Cloud SQL:', err);
+          }
+        )
       );
     }
 
@@ -1508,11 +1603,20 @@ async function startServer() {
           : {};
       rep.stats = {
         ...prevStats,
-        photoCount: Object.keys(reportPhotos).length,
+        photoCount: Math.max(nextIds.length, Object.keys(reportPhotos).length),
       };
       rep.updatedAt = nowIso;
+      sqlTasks.push(
+        sqlUpsertInspectionReport(reportId, rep).catch((err) => {
+          console.error(
+            'Failed to update report photoIds in Cloud SQL:',
+            err
+          );
+        })
+      );
     }
 
+    await Promise.all(sqlTasks);
     schedulePersistCloudStore();
     const addedPhotosPayload = addedPhotoIds.map((pid) => ({
       id: pid,
@@ -1545,7 +1649,7 @@ async function startServer() {
     res.json({ ok: true, count: addedPhotoIds.length });
   });
 
-  app.delete('/api/cloud/reports/:reportId/photos', (req, res) => {
+  app.delete('/api/cloud/reports/:reportId/photos', async (req, res) => {
     const { reportId } = req.params;
     if (!isValidEntityId(reportId)) {
       res.status(400).json({ error: 'Invalid report ID.' });
@@ -1556,6 +1660,7 @@ async function startServer() {
     const rawIds = Array.isArray(body?.photoIds) ? body.photoIds : [];
     const validIds = rawIds.filter(isValidEntityId);
     const deleteFromVault = body?.deleteFromVault === true;
+    const sqlTasks: Promise<unknown>[] = [];
 
     const reportPhotos = Object.prototype.hasOwnProperty.call(
       cloudStore.photos,
@@ -1564,18 +1669,25 @@ async function startServer() {
       ? cloudStore.photos[reportId]
       : null;
 
-    if (reportPhotos) {
-      for (const pid of validIds) {
+    for (const pid of validIds) {
+      if (reportPhotos) {
         delete reportPhotos[pid];
-        void sqlDeleteInspectionPhoto(reportId, pid).catch((err) => {
-          console.error('Failed to delete photo from Cloud SQL:', err);
-        });
       }
+      sqlTasks.push(
+        sqlDeleteInspectionPhoto(reportId, pid).catch((err) => {
+          console.error('Failed to delete photo from Cloud SQL:', err);
+        })
+      );
     }
 
     if (deleteFromVault) {
       for (const pid of validIds) {
         delete cloudStore.vaultPhotos[pid];
+        sqlTasks.push(
+          sqlDeleteInspectionPhotoByPhotoId(pid).catch((err) => {
+            console.error('Failed to delete vault photo from Cloud SQL:', err);
+          })
+        );
       }
     }
 
@@ -1601,8 +1713,17 @@ async function startServer() {
           : remainingIds.length,
       };
       rep.updatedAt = nowIso;
+      sqlTasks.push(
+        sqlUpsertInspectionReport(reportId, rep).catch((err) => {
+          console.error(
+            'Failed to update report after photo delete in Cloud SQL:',
+            err
+          );
+        })
+      );
     }
 
+    await Promise.all(sqlTasks);
     schedulePersistCloudStore();
     const reqSessionId =
       typeof body?.sessionId === 'string' ? body.sessionId : '';
@@ -1631,18 +1752,47 @@ async function startServer() {
     res.json({ ok: true });
   });
 
-  app.get('/api/cloud/photos', (req, res) => {
+  app.get('/api/cloud/photos', async (req, res) => {
     const rawIds =
       typeof req.query.reportIds === 'string'
         ? req.query.reportIds.split(',')
         : [];
     const reportIds = rawIds.map((s) => s.trim()).filter(isValidEntityId);
-    const results: Array<{
-      id: string;
-      reportId: string;
-      data: Record<string, unknown>;
-    }> = [];
-    const seenPhotoIds = new Set<string>();
+    const byPhotoId = new Map<
+      string,
+      { id: string; reportId: string; data: Record<string, unknown> }
+    >();
+
+    // Hydrate directly from Cloud SQL first so photos survive server restarts / multi-instance reads
+    try {
+      const sqlPhotos =
+        reportIds.length > 0
+          ? await sqlGetInspectionPhotosByReportIds(reportIds)
+          : await sqlGetAllInspectionPhotos();
+      for (const sp of sqlPhotos) {
+        if (sp.reportId && sp.reportId !== 'vault') {
+          if (!Object.prototype.hasOwnProperty.call(cloudStore.photos, sp.reportId)) {
+            cloudStore.photos[sp.reportId] = {};
+          }
+          if (isNewerRecord(sp.data, cloudStore.photos[sp.reportId][sp.id])) {
+            cloudStore.photos[sp.reportId][sp.id] = sp.data;
+          }
+        }
+        if (isNewerRecord(sp.data, cloudStore.vaultPhotos[sp.id])) {
+          cloudStore.vaultPhotos[sp.id] = {
+            ...sp.data,
+            reportId: sp.data.reportId || sp.reportId || 'vault',
+          };
+        }
+        byPhotoId.set(sp.id, {
+          id: sp.id,
+          reportId: sp.reportId || 'vault',
+          data: sp.data,
+        });
+      }
+    } catch (err) {
+      console.error('Cloud SQL photos query fallback:', err);
+    }
 
     for (const rid of reportIds) {
       const map = Object.prototype.hasOwnProperty.call(cloudStore.photos, rid)
@@ -1650,25 +1800,41 @@ async function startServer() {
         : null;
       if (!map) continue;
       for (const [pid, pdata] of Object.entries(map)) {
-        seenPhotoIds.add(pid);
-        results.push({ id: pid, reportId: rid, data: pdata });
+        const existing = byPhotoId.get(pid);
+        if (!existing || isNewerRecord(pdata, existing.data)) {
+          byPhotoId.set(pid, { id: pid, reportId: rid, data: pdata });
+        }
       }
     }
 
     // Also include all separate Photo Vault photos so detached/archived photos stay accessible
     for (const [pid, pdata] of Object.entries(cloudStore.vaultPhotos)) {
-      if (seenPhotoIds.has(pid)) continue;
+      if (byPhotoId.has(pid)) continue;
       const repId =
         typeof pdata.reportId === 'string' && isValidEntityId(pdata.reportId)
           ? pdata.reportId
           : 'vault';
-      results.push({ id: pid, reportId: repId, data: pdata });
+      byPhotoId.set(pid, { id: pid, reportId: repId, data: pdata });
     }
 
-    res.json({ photos: results });
+    res.json({ photos: Array.from(byPhotoId.values()) });
   });
 
-  app.get('/api/cloud/vault-photos', (_req, res) => {
+  app.get('/api/cloud/vault-photos', async (_req, res) => {
+    try {
+      const sqlPhotos = await sqlGetAllInspectionPhotos();
+      for (const sp of sqlPhotos) {
+        if (isNewerRecord(sp.data, cloudStore.vaultPhotos[sp.id])) {
+          cloudStore.vaultPhotos[sp.id] = {
+            ...sp.data,
+            reportId: sp.data.reportId || sp.reportId || 'vault',
+          };
+        }
+      }
+    } catch (err) {
+      console.error('Cloud SQL vault photos query fallback:', err);
+    }
+
     const results: Array<{
       id: string;
       reportId: string;
@@ -1684,7 +1850,7 @@ async function startServer() {
     res.json({ photos: results });
   });
 
-  app.post('/api/cloud/vault-photos', (req, res) => {
+  app.post('/api/cloud/vault-photos', async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
     if (!body || !Array.isArray(body.photos)) {
       res.status(400).json({ error: 'Expected photos array.' });
@@ -1692,6 +1858,7 @@ async function startServer() {
     }
     const nowIso = new Date().toISOString();
     let count = 0;
+    const sqlTasks: Promise<unknown>[] = [];
     for (const rawEntry of body.photos.slice(0, 250)) {
       if (!rawEntry || typeof rawEntry !== 'object') continue;
       const entry = rawEntry as Record<string, unknown>;
@@ -1704,23 +1871,42 @@ async function startServer() {
       )
         ? cloudStore.vaultPhotos[photoId]
         : null;
-      cloudStore.vaultPhotos[photoId] = existing
+      const nextRecord: Record<string, unknown> = existing
         ? { ...existing, ...incoming, updatedAt: nowIso }
         : { ...incoming, createdAt: incoming.createdAt || nowIso, updatedAt: nowIso };
+      cloudStore.vaultPhotos[photoId] = nextRecord;
+      const repId =
+        typeof nextRecord.reportId === 'string' &&
+        isValidEntityId(nextRecord.reportId)
+          ? nextRecord.reportId
+          : 'vault';
+      sqlTasks.push(
+        sqlUpsertInspectionPhoto(repId, photoId, nextRecord).catch((err) => {
+          console.error('Failed to upsert vault photo to Cloud SQL:', err);
+        })
+      );
       count++;
     }
+    await Promise.all(sqlTasks);
     schedulePersistCloudStore();
     broadcastCloudEvent({ type: 'vault', updatedAt: nowIso });
     res.json({ ok: true, count });
   });
 
-  app.delete('/api/cloud/vault-photos', (req, res) => {
+  app.delete('/api/cloud/vault-photos', async (req, res) => {
     const body = req.body as Record<string, unknown> | undefined;
     const rawIds = Array.isArray(body?.photoIds) ? body.photoIds : [];
     const validIds = rawIds.filter(isValidEntityId);
+    const sqlTasks: Promise<unknown>[] = [];
     for (const pid of validIds) {
       delete cloudStore.vaultPhotos[pid];
+      sqlTasks.push(
+        sqlDeleteInspectionPhotoByPhotoId(pid).catch((err) => {
+          console.error('Failed to delete vault photo from Cloud SQL:', err);
+        })
+      );
     }
+    await Promise.all(sqlTasks);
     schedulePersistCloudStore();
     broadcastCloudEvent({
       type: 'vault',
@@ -2012,6 +2198,8 @@ async function startServer() {
       }
     });
   }
+
+  void hydrateCloudStoreFromSql();
 
   const PORT = Number(process.env.PORT) || 3000;
   httpServer.listen(PORT, '0.0.0.0', () => {

@@ -1,4 +1,4 @@
-import { desc, eq } from 'drizzle-orm';
+import { desc, eq, inArray } from 'drizzle-orm';
 import { db } from './index.ts';
 import {
   inspectionHistory,
@@ -279,6 +279,93 @@ export async function sqlDeleteInspectionPhoto(
   }
 }
 
+export async function sqlGetAllInspectionPhotos(): Promise<
+  Array<{ id: string; reportId: string; data: Record<string, unknown> }>
+> {
+  if (!isSqlConfigured()) return [];
+  try {
+    const rows = await db
+      .select()
+      .from(inspectionPhotos)
+      .orderBy(desc(inspectionPhotos.updatedAt));
+    const list: Array<{
+      id: string;
+      reportId: string;
+      data: Record<string, unknown>;
+    }> = [];
+    for (const row of rows) {
+      try {
+        const data = JSON.parse(row.photoDataJson) as Record<string, unknown>;
+        list.push({ id: row.photoId, reportId: row.reportId, data });
+      } catch {
+        // ignore malformed photo json
+      }
+    }
+    return list;
+  } catch (error) {
+    console.error('Database query failed in sqlGetAllInspectionPhotos:', error);
+    throw new Error('Database query failed. Please try again later.', {
+      cause: error,
+    });
+  }
+}
+
+export async function sqlGetInspectionPhotosByReportIds(
+  reportIds: string[]
+): Promise<
+  Array<{ id: string; reportId: string; data: Record<string, unknown> }>
+> {
+  if (!isSqlConfigured() || reportIds.length === 0) return [];
+  try {
+    const rows = await db
+      .select()
+      .from(inspectionPhotos)
+      .where(inArray(inspectionPhotos.reportId, reportIds))
+      .orderBy(desc(inspectionPhotos.updatedAt));
+    const list: Array<{
+      id: string;
+      reportId: string;
+      data: Record<string, unknown>;
+    }> = [];
+    for (const row of rows) {
+      try {
+        const data = JSON.parse(row.photoDataJson) as Record<string, unknown>;
+        list.push({ id: row.photoId, reportId: row.reportId, data });
+      } catch {
+        // ignore malformed photo json
+      }
+    }
+    return list;
+  } catch (error) {
+    console.error(
+      'Database query failed in sqlGetInspectionPhotosByReportIds:',
+      error
+    );
+    throw new Error('Database query failed. Please try again later.', {
+      cause: error,
+    });
+  }
+}
+
+export async function sqlDeleteInspectionPhotoByPhotoId(
+  photoId: string
+): Promise<void> {
+  if (!isSqlConfigured()) return;
+  try {
+    await db
+      .delete(inspectionPhotos)
+      .where(eq(inspectionPhotos.photoId, photoId));
+  } catch (error) {
+    console.error(
+      'Database query failed in sqlDeleteInspectionPhotoByPhotoId:',
+      error
+    );
+    throw new Error('Database query failed. Please try again later.', {
+      cause: error,
+    });
+  }
+}
+
 export async function sqlUpsertHistoryEntry(
   reportId: string,
   entryId: string,
@@ -405,6 +492,30 @@ export async function sqlDeleteShareLink(shareId: string): Promise<void> {
     await db.delete(shareLinks).where(eq(shareLinks.shareId, shareId));
   } catch (error) {
     console.error('Database query failed in sqlDeleteShareLink:', error);
+    throw new Error('Database query failed. Please try again later.', {
+      cause: error,
+    });
+  }
+}
+
+export async function sqlGetAllShareLinks(): Promise<
+  Array<{ shareId: string; data: Record<string, unknown> }>
+> {
+  if (!isSqlConfigured()) return [];
+  try {
+    const rows = await db.select().from(shareLinks);
+    const list: Array<{ shareId: string; data: Record<string, unknown> }> = [];
+    for (const row of rows) {
+      try {
+        const data = JSON.parse(row.shareDataJson) as Record<string, unknown>;
+        list.push({ shareId: row.shareId, data });
+      } catch {
+        // ignore malformed json
+      }
+    }
+    return list;
+  } catch (error) {
+    console.error('Database query failed in sqlGetAllShareLinks:', error);
     throw new Error('Database query failed. Please try again later.', {
       cause: error,
     });
