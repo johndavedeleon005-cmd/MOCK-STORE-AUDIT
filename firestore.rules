@@ -55,6 +55,8 @@ service cloud.firestore {
         && isOptionalString(data, 'inspectionDate', 20)
         && isOptionalString(data, 'dataUrl', 920000)
         && isOptionalString(data, 'capturedAt', 40)
+        && isOptionalString(data, 'lastEditedBySessionId', 128)
+        && isOptionalString(data, 'lastEditedByName', 160)
         && (!('itemNumber' in data) || (data.itemNumber is int && data.itemNumber >= 1 && data.itemNumber <= 50));
     }
 
@@ -65,6 +67,16 @@ service cloud.firestore {
         && isOptionalString(data, 'actorName', 160)
         && isOptionalString(data, 'actionLabel', 160)
         && isOptionalString(data, 'changeSummary', 500);
+    }
+
+    function isValidPresenceData(data) {
+      return isOptionalString(data, 'sessionId', 128)
+        && isOptionalString(data, 'inspectorName', 160)
+        && isOptionalString(data, 'email', 200)
+        && isOptionalString(data, 'color', 24)
+        && isOptionalString(data, 'reportId', 128)
+        && isOptionalString(data, 'activeSectionCode', 8)
+        && isOptionalString(data, 'lastSeenAt', 40);
     }
 
     function isValidShareLinkData(data) {
@@ -96,6 +108,13 @@ service cloud.firestore {
         allow get: if isValidId(reportId) && isValidId(entryId);
         allow create, update: if isValidId(reportId) && isValidId(entryId) && isValidHistoryData(request.resource.data);
         allow delete: if isValidId(reportId) && isValidId(entryId);
+      }
+
+      match /presence/{sessionId} {
+        allow list: if isValidId(reportId);
+        allow get: if isValidId(reportId) && isValidId(sessionId);
+        allow create, update: if isValidId(reportId) && isValidId(sessionId) && isValidPresenceData(request.resource.data);
+        allow delete: if isValidId(reportId) && isValidId(sessionId);
       }
     }
 

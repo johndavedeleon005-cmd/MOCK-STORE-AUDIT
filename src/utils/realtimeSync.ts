@@ -1,3 +1,11 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  setDoc,
+} from 'firebase/firestore';
+import { db, isFirestoreEnabled } from '../firebase';
 import type { SignOffRoleKey } from '../types/inspection';
 
 export type RealtimeConnectionStatus =
@@ -81,6 +89,37 @@ type PendingAck = {
   timer: number;
 };
 
+const PRESENCE_PALETTE = [
+  '#059669',
+  '#2563eb',
+  '#7c3aed',
+  '#d97706',
+  '#db2777',
+  '#0891b2',
+  '#4f46e5',
+];
+
+function pickInspectorColor(sessionId: string): string {
+  let hash = 0;
+  for (let i = 0; i < sessionId.length; i++) {
+    hash = (hash * 31 + sessionId.charCodeAt(i)) | 0;
+  }
+  return PRESENCE_PALETTE[Math.abs(hash) % PRESENCE_PALETTE.length];
+}
+
+export function isStaticHostEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location.hostname || '').toLowerCase();
+  return (
+    host === 'github.io' ||
+    host.endsWith('.github.io') ||
+    host.endsWith('.pages.dev') ||
+    host.endsWith('.netlify.app')
+  );
+}
+
+const PRESENCE_STALE_MS = 120_000;
+
 class RealtimeSyncClient {
   private ws: WebSocket | null = null;
   private status: RealtimeConnectionStatus = 'disconnected';
@@ -89,6 +128,11 @@ class RealtimeSyncClient {
   private pingTimer: number | null = null;
   private started = false;
   private reqCounter = 0;
+  private firestoreMode = isStaticHostEnvironment();
+  private firestorePresenceUnsub: (() => void) | null = null;
+  private firestoreHeartbeatTimer: number | null = null;
+  private firestoreFocusDebounceTimer: number | null = null;
+  private activeFirestoreRoomId: string | null = null;
 
   private currentRoom: {
     reportId: string;
@@ -113,29 +157,97 @@ class RealtimeSyncClient {
   constructor() {
     if (typeof window !== 'undefined') {
       window.addEventListener('online', () => {
+        if (this.firestoreMode) {
+          const wasOffline = this.status !== 'connected';
+          this.setStatus('connected');
+          this.syncFirestorePresenceNow();
+          if (wasOffline) {
+            this.notifyReconnectListeners();
+          }
+          return;
+        }
         if (this.started && this.status !== 'connected') {
           this.reconnectAttempts = 0;
           this.connect();
         }
       });
-      document.addEventListener('visibilitychange', () => {
-        if (
-          document.visibilityState === 'visible' &&
-          this.started &&
-          (!this.ws || this.ws.readyState !== WebSocket.OPEN)
-        ) {
-          this.reconnectAttempts = 0;
-          this.connect();
+
+      window.addEventListener('offline', () => {
+        if (this.firestoreMode) {
+          this.setStatus('disconnected');
         }
       });
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          if (this.firestoreMode) {
+            if (typeof navigator === 'undefined' || navigator.onLine) {
+              this.setStatus('connected');
+              this.syncFirestorePresenceNow();
+            }
+            return;
+          }
+          if (
+            this.started &&
+            (!this.ws || this.ws.readyState !== WebSocket.OPEN)
+          ) {
+            this.reconnectAttempts = 0;
+            this.connect();
+          }
+        }
+      });
+
+      const cleanupPresence = () => {
+        if (this.currentRoom && isFirestoreEnabled) {
+          const { reportId, sessionId } = this.currentRoom;
+          if (reportId && sessionId) {
+            void deleteDoc(
+              doc(db, 'reports', reportId, 'presence', sessionId)
+            ).catch(() => undefined);
+          }
+        }
+      };
+      window.addEventListener('pagehide', cleanupPresence);
+      window.addEventListener('beforeunload', cleanupPresence);
+    }
+  }
+
+  private notifyReconnectListeners(): void {
+    for (const cb of Array.from(this.reconnectListeners)) {
+      try {
+        cb();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private notifyPresenceListeners(list: LiveInspectorPresence[]): void {
+    this.currentPresence = list;
+    for (const cb of Array.from(this.presenceListeners)) {
+      try {
+        cb(list);
+      } catch {
+        // ignore
+      }
     }
   }
 
   public start(): void {
-    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
+    if (typeof window === 'undefined') {
       return;
     }
-    if (this.disabled) {
+    if (this.firestoreMode) {
+      this.started = true;
+      this.setStatus(
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'disconnected'
+          : 'connected'
+      );
+      this.ensureFirestoreRoomPresence();
+      return;
+    }
+    if (typeof WebSocket === 'undefined') {
       return;
     }
     if (this.started) {
@@ -148,11 +260,16 @@ class RealtimeSyncClient {
     this.connect();
   }
 
-  private disabled = false;
-
-  public disable(): void {
-    this.disabled = true;
-    this.started = false;
+  /**
+   * Switches from Express WebSocket transport to serverless Firebase Firestore
+   * real-time transport (used automatically on GitHub Pages and static hosts).
+   */
+  public enableFirestoreMode(): void {
+    if (this.firestoreMode && this.status === 'connected') {
+      return;
+    }
+    this.firestoreMode = true;
+    this.started = true;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -169,7 +286,25 @@ class RealtimeSyncClient {
       }
       this.ws = null;
     }
-    this.setStatus('disconnected');
+    for (const [reqId, pending] of Array.from(this.pendingAcks.entries())) {
+      window.clearTimeout(pending.timer);
+      pending.resolve(null);
+      this.pendingAcks.delete(reqId);
+    }
+    this.setStatus(
+      typeof navigator !== 'undefined' && !navigator.onLine
+        ? 'disconnected'
+        : 'connected'
+    );
+    this.ensureFirestoreRoomPresence();
+  }
+
+  public disable(): void {
+    this.enableFirestoreMode();
+  }
+
+  public isFirestoreRealtimeMode(): boolean {
+    return this.firestoreMode;
   }
 
   public getStatus(): RealtimeConnectionStatus {
@@ -177,6 +312,9 @@ class RealtimeSyncClient {
   }
 
   public isConnected(): boolean {
+    if (this.firestoreMode) {
+      return false; // Return false for WS packet sends so cloudReports writes directly to Firestore
+    }
     return (
       this.status === 'connected' &&
       this.ws !== null &&
@@ -200,12 +338,150 @@ class RealtimeSyncClient {
     }
   }
 
+  private buildLocalPresenceEntry(): LiveInspectorPresence | null {
+    if (!this.currentRoom) return null;
+    return {
+      sessionId: this.currentRoom.sessionId,
+      inspectorName: this.currentRoom.inspectorName || 'Inspector',
+      email: this.currentRoom.email || '',
+      color: pickInspectorColor(this.currentRoom.sessionId),
+      reportId: this.currentRoom.reportId,
+      activeItemNumber: this.currentRoom.activeItemNumber,
+      activeSectionCode: this.currentRoom.activeSectionCode,
+      lastSeenAt: new Date().toISOString(),
+    };
+  }
+
+  private syncFirestorePresenceNow(): void {
+    if (!isFirestoreEnabled || !this.currentRoom) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const room = this.currentRoom;
+    const presenceRef = doc(
+      db,
+      'reports',
+      room.reportId,
+      'presence',
+      room.sessionId
+    );
+    const nowIso = new Date().toISOString();
+    const payload: Record<string, unknown> = {
+      sessionId: room.sessionId,
+      inspectorName: (room.inspectorName || 'Inspector').slice(0, 160),
+      email: (room.email || '').slice(0, 200),
+      color: pickInspectorColor(room.sessionId),
+      reportId: room.reportId,
+      activeItemNumber:
+        typeof room.activeItemNumber === 'number' ? room.activeItemNumber : 0,
+      activeSectionCode: (room.activeSectionCode || '').slice(0, 8),
+      lastSeenAt: nowIso,
+      lastSeenMs: Date.now(),
+    };
+    void setDoc(presenceRef, payload, { merge: true }).catch(() => undefined);
+  }
+
+  private ensureFirestoreRoomPresence(): void {
+    if (!this.currentRoom) return;
+    const localSelf = this.buildLocalPresenceEntry();
+    if (localSelf && this.currentPresence.length === 0) {
+      this.notifyPresenceListeners([localSelf]);
+    }
+    if (!isFirestoreEnabled) return;
+
+    const targetReportId = this.currentRoom.reportId;
+    this.syncFirestorePresenceNow();
+
+    if (this.firestoreHeartbeatTimer === null) {
+      this.firestoreHeartbeatTimer = window.setInterval(() => {
+        this.syncFirestorePresenceNow();
+      }, 35_000);
+    }
+
+    if (
+      this.activeFirestoreRoomId === targetReportId &&
+      this.firestorePresenceUnsub
+    ) {
+      return;
+    }
+
+    if (this.firestorePresenceUnsub) {
+      this.firestorePresenceUnsub();
+      this.firestorePresenceUnsub = null;
+    }
+    this.activeFirestoreRoomId = targetReportId;
+
+    try {
+      const colRef = collection(db, 'reports', targetReportId, 'presence');
+      this.firestorePresenceUnsub = onSnapshot(
+        colRef,
+        (snap) => {
+          if (!this.currentRoom || this.currentRoom.reportId !== targetReportId) {
+            return;
+          }
+          const nowMs = Date.now();
+          const bySession = new Map<string, LiveInspectorPresence>();
+          const selfEntry = this.buildLocalPresenceEntry();
+          if (selfEntry) {
+            bySession.set(selfEntry.sessionId, selfEntry);
+          }
+
+          for (const d of snap.docs) {
+            const raw = d.data() as Record<string, unknown>;
+            const sid = String(raw.sessionId || d.id);
+            const seenMs =
+              typeof raw.lastSeenMs === 'number'
+                ? raw.lastSeenMs
+                : Date.parse(String(raw.lastSeenAt || '')) || 0;
+            if (sid !== this.currentRoom.sessionId && nowMs - seenMs > PRESENCE_STALE_MS) {
+              continue;
+            }
+            const itemNum = Number(raw.activeItemNumber || 0);
+            bySession.set(sid, {
+              sessionId: sid,
+              inspectorName: String(raw.inspectorName || 'Inspector'),
+              email: String(raw.email || ''),
+              color: String(raw.color || pickInspectorColor(sid)),
+              reportId: targetReportId,
+              activeItemNumber: itemNum > 0 ? itemNum : null,
+              activeSectionCode: raw.activeSectionCode
+                ? String(raw.activeSectionCode)
+                : null,
+              lastSeenAt: String(raw.lastSeenAt || new Date().toISOString()),
+            });
+          }
+
+          this.notifyPresenceListeners(Array.from(bySession.values()));
+        },
+        () => {
+          // If collection read fails, still show local inspector presence
+          const selfEntry = this.buildLocalPresenceEntry();
+          if (selfEntry) {
+            this.notifyPresenceListeners([selfEntry]);
+          }
+        }
+      );
+    } catch {
+      const selfEntry = this.buildLocalPresenceEntry();
+      if (selfEntry) {
+        this.notifyPresenceListeners([selfEntry]);
+      }
+    }
+  }
+
   private getWsUrl(): string {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${protocol}//${window.location.host}/ws/realtime`;
   }
 
   private connect(): void {
+    if (this.firestoreMode) {
+      this.setStatus(
+        typeof navigator !== 'undefined' && !navigator.onLine
+          ? 'disconnected'
+          : 'connected'
+      );
+      this.ensureFirestoreRoomPresence();
+      return;
+    }
     if (typeof window === 'undefined' || typeof WebSocket === 'undefined') {
       return;
     }
@@ -251,13 +527,7 @@ class RealtimeSyncClient {
         }, 20_000);
 
         if (didReconnect) {
-          for (const cb of Array.from(this.reconnectListeners)) {
-            try {
-              cb();
-            } catch {
-              // ignore
-            }
-          }
+          this.notifyReconnectListeners();
         }
       };
 
@@ -282,11 +552,21 @@ class RealtimeSyncClient {
           window.clearInterval(this.pingTimer);
           this.pingTimer = null;
         }
-        // Fail any in-flight WS acks immediately so callers can fall back to HTTP cleanly
+        // Fail any in-flight WS acks immediately so callers can fall back to HTTP/Firestore cleanly
         for (const [reqId, pending] of Array.from(this.pendingAcks.entries())) {
           window.clearTimeout(pending.timer);
           pending.resolve(null);
           this.pendingAcks.delete(reqId);
+        }
+
+        if (this.firestoreMode) {
+          this.setStatus(
+            typeof navigator !== 'undefined' && !navigator.onLine
+              ? 'disconnected'
+              : 'connected'
+          );
+          this.ensureFirestoreRoomPresence();
+          return;
         }
 
         if (!this.started) {
@@ -321,6 +601,26 @@ class RealtimeSyncClient {
     }
   }
 
+  public emitPhotosUpdated(ev: PhotosUpdatedEvent): void {
+    for (const cb of Array.from(this.photosListeners)) {
+      try {
+        cb(ev);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  public emitReportDelta(ev: ReportDeltaEvent): void {
+    for (const cb of Array.from(this.deltaListeners)) {
+      try {
+        cb(ev);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private handleMessage(msg: Record<string, unknown>): void {
     const type = typeof msg.type === 'string' ? msg.type : '';
 
@@ -351,14 +651,7 @@ class RealtimeSyncClient {
         const list = Array.isArray(msg.inspectors)
           ? (msg.inspectors as LiveInspectorPresence[])
           : [];
-        this.currentPresence = list;
-        for (const cb of Array.from(this.presenceListeners)) {
-          try {
-            cb(list);
-          } catch {
-            // ignore
-          }
-        }
+        this.notifyPresenceListeners(list);
       }
       return;
     }
@@ -385,13 +678,7 @@ class RealtimeSyncClient {
             ? (msg.data as Record<string, unknown>)
             : {},
       };
-      for (const cb of Array.from(this.deltaListeners)) {
-        try {
-          cb(ev);
-        } catch {
-          // ignore
-        }
-      }
+      this.emitReportDelta(ev);
       return;
     }
 
@@ -437,13 +724,7 @@ class RealtimeSyncClient {
           ? (msg.deletedPhotoIds as string[]).map(String)
           : undefined,
       };
-      for (const cb of Array.from(this.photosListeners)) {
-        try {
-          cb(ev);
-        } catch {
-          // ignore
-        }
-      }
+      this.emitPhotosUpdated(ev);
       return;
     }
 
@@ -481,8 +762,16 @@ class RealtimeSyncClient {
       email: string;
     }
   ): void {
-    this.start();
-    const sameRoom = this.currentRoom?.reportId === reportId;
+    const prevReportId = this.currentRoom?.reportId;
+    const prevSessionId = this.currentRoom?.sessionId;
+    const sameRoom = prevReportId === reportId;
+
+    if (!sameRoom && prevReportId && prevSessionId && isFirestoreEnabled) {
+      void deleteDoc(
+        doc(db, 'reports', prevReportId, 'presence', prevSessionId)
+      ).catch(() => undefined);
+    }
+
     this.currentRoom = {
       reportId,
       sessionId: info.sessionId,
@@ -491,16 +780,18 @@ class RealtimeSyncClient {
       activeItemNumber: sameRoom ? this.currentRoom?.activeItemNumber ?? null : null,
       activeSectionCode: sameRoom ? this.currentRoom?.activeSectionCode ?? null : null,
     };
+
+    this.start();
+
     if (!sameRoom) {
-      this.currentPresence = [];
-      for (const cb of Array.from(this.presenceListeners)) {
-        try {
-          cb([]);
-        } catch {
-          // ignore
-        }
-      }
+      const selfEntry = this.buildLocalPresenceEntry();
+      this.notifyPresenceListeners(selfEntry ? [selfEntry] : []);
     }
+
+    if (this.firestoreMode || isFirestoreEnabled) {
+      this.ensureFirestoreRoomPresence();
+    }
+
     this.sendRaw({
       type: 'presence:join',
       ...this.currentRoom,
@@ -523,12 +814,36 @@ class RealtimeSyncClient {
       activeItemNumber,
       activeSectionCode,
     };
+
+    // Update local presence entry immediately
+    const updatedList = this.currentPresence.map((p) =>
+      p.sessionId === this.currentRoom?.sessionId
+        ? {
+            ...p,
+            activeItemNumber,
+            activeSectionCode,
+            lastSeenAt: new Date().toISOString(),
+          }
+        : p
+    );
+    this.notifyPresenceListeners(updatedList);
+
     this.sendRaw({
       type: 'presence:focus',
       reportId: this.currentRoom.reportId,
       activeItemNumber,
       activeSectionCode,
     });
+
+    if (this.firestoreMode || isFirestoreEnabled) {
+      if (this.firestoreFocusDebounceTimer !== null) {
+        window.clearTimeout(this.firestoreFocusDebounceTimer);
+      }
+      this.firestoreFocusDebounceTimer = window.setTimeout(() => {
+        this.firestoreFocusDebounceTimer = null;
+        this.syncFirestorePresenceNow();
+      }, 350);
+    }
   }
 
   public requestReportSync(reportId: string): void {

@@ -362,6 +362,50 @@
         }
       },
       "required": ["id", "reportId", "savedAtIso"]
+    },
+    "InspectorPresence": {
+      "title": "InspectorPresence",
+      "description": "Live inspector presence and active checklist item focus for real-time collaboration on static hosts such as GitHub Pages.",
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "inspectorName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "color": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "reportId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "activeItemNumber": {
+          "type": "integer"
+        },
+        "activeSectionCode": {
+          "type": "string",
+          "maxLength": 8
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "lastSeenMs": {
+          "type": "integer"
+        }
+      },
+      "required": ["sessionId", "inspectorName", "reportId", "lastSeenAt"]
     }
   },
   "firestore": {
@@ -382,6 +426,12 @@
         "$ref": "#/entities/ChecklistHistoryEntry"
       },
       "description": "Stores lightweight checklist revision history snapshots for a parent inspection report."
+    },
+    "/reports/{reportId}/presence/{sessionId}": {
+      "schema": {
+        "$ref": "#/entities/InspectorPresence"
+      },
+      "description": "Stores live inspector presence and active checklist item focus for real-time collaboration."
     },
     "/shareLinks/{shareId}": {
       "schema": {

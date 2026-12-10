@@ -488,6 +488,7 @@ export default function App() {
   hasUnsavedCloudChangesRef.current = hasUnsavedCloudChanges;
   const lastSyncedAtRef = useRef<string | null>(lastSyncedAt);
   lastSyncedAtRef.current = lastSyncedAt;
+  const autoHydratedLatestCloudReportRef = useRef<boolean>(false);
 
   const isReadOnlyViewer = activeCollaboration?.accessRole === 'viewer';
 
@@ -957,10 +958,13 @@ export default function App() {
       }
 
       if (pendingShareLinkToken) {
-        // When recipient is not signed in with Google, open in Public Read-Only Online View with graphs
+        // When recipient is not signed in with Google, allow PIN-authenticated inspectors to co-edit editor links,
+        // and open unauthenticated visitors in Public Read-Only Online View with graphs
         if (!user || !user.email) {
           setIsLoadingPublicReport(true);
-          setIsPublicViewOpen(true);
+          if (!isPinUnlocked) {
+            setIsPublicViewOpen(true);
+          }
           try {
             const preview = await getShareLinkPreviewOnline(
               pendingShareLinkToken
@@ -974,10 +978,20 @@ export default function App() {
               );
               if (cancelled) return;
               if (loaded) {
+                const resolvedRole =
+                  preview.ownerId === effectiveUid
+                    ? 'owner'
+                    : isPinUnlocked && preview.role === 'editor'
+                      ? 'editor'
+                      : 'viewer';
+                lastHistorySnapshotRef.current.set(
+                  sanitizeId(loaded.report.id, 'insp'),
+                  loaded.report
+                );
                 setReport(loaded.report);
                 setActiveCollaboration({
                   ...loaded.collaboration,
-                  accessRole: 'viewer',
+                  accessRole: resolvedRole,
                 });
                 setHasUnsavedCloudChanges(false);
                 setLastSyncedAt(
@@ -985,6 +999,15 @@ export default function App() {
                 );
                 setRemoteUpdateNotice(null);
                 resetDirtyTracker();
+                if (isPinUnlocked) {
+                  setIsPublicViewOpen(false);
+                  setViewMode('form');
+                  showToast(
+                    resolvedRole === 'owner'
+                      ? 'Opened your report from share link'
+                      : `Opened shared report (${resolvedRole === 'editor' ? 'Can Edit' : 'View Only'})`
+                  );
+                }
               }
             } else {
               showToast('Shared link is invalid or has been revoked');
@@ -995,6 +1018,9 @@ export default function App() {
             if (!cancelled) {
               setIsLoadingPublicReport(false);
               setPendingShareLinkToken(null);
+              if (isPinUnlocked) {
+                clearUrlShareParams();
+              }
             }
           }
           return;
@@ -1148,8 +1174,65 @@ export default function App() {
     });
     const unsubPhotos = realtimeSync.subscribePhotosUpdated((ev) => {
       const safeCurrentId = sanitizeId(reportRef.current.id, 'insp');
-      if (ev.reportId !== safeCurrentId) return;
       if (ev.sessionId && ev.sessionId === CLIENT_SESSION_ID) return;
+      const isInitialHydrate = ev.sessionId === 'initial-hydrate';
+
+      // Keep Photo Vault state updated in real time whenever any report's photos change
+      if (ev.action === 'upsert' && Array.isArray(ev.addedPhotos) && ev.addedPhotos.length > 0) {
+        setCloudPhotos((prev) => {
+          const byId = new Map<string, StoredPhotoRecord>();
+          for (const existing of prev) {
+            byId.set(existing.id, existing);
+          }
+          for (const entry of ev.addedPhotos ?? []) {
+            if (!entry?.id || !entry.data) continue;
+            const pd = entry.data;
+            const prevRec = byId.get(entry.id);
+            const dataUrl =
+              typeof pd.dataUrl === 'string' && pd.dataUrl
+                ? pd.dataUrl
+                : prevRec?.dataUrl ?? '';
+            if (!dataUrl) continue;
+            byId.set(entry.id, {
+              id: entry.id,
+              reportId: ev.reportId || String(pd.reportId ?? prevRec?.reportId ?? safeCurrentId),
+              storeLocation: String(
+                pd.storeLocation ?? prevRec?.storeLocation ?? 'Untitled Store'
+              ),
+              inspectionDate: String(
+                pd.inspectionDate ?? prevRec?.inspectionDate ?? ''
+              ),
+              itemNumber: Number(pd.itemNumber ?? prevRec?.itemNumber ?? 1),
+              sectionCode: String(pd.sectionCode ?? prevRec?.sectionCode ?? 'A'),
+              sectionTitle: String(pd.sectionTitle ?? prevRec?.sectionTitle ?? ''),
+              itemText: String(pd.itemText ?? prevRec?.itemText ?? ''),
+              complied:
+                pd.complied === 'Yes' || pd.complied === 'No' || pd.complied === 'N/A'
+                  ? pd.complied
+                  : prevRec?.complied ?? '',
+              deviation: String(pd.deviation ?? prevRec?.deviation ?? ''),
+              caption: String(pd.caption ?? prevRec?.caption ?? ''),
+              capturedAt: String(
+                pd.capturedAt ?? prevRec?.capturedAt ?? new Date().toISOString()
+              ),
+              fileName: String(pd.fileName ?? prevRec?.fileName ?? ''),
+              dataUrl,
+            });
+          }
+          return Array.from(byId.values()).sort((a, b) =>
+            (b.capturedAt || '').localeCompare(a.capturedAt || '')
+          );
+        });
+      } else if (
+        ev.action === 'delete' &&
+        Array.isArray(ev.deletedPhotoIds) &&
+        ev.deletedPhotoIds.length > 0
+      ) {
+        const deletedSet = new Set(ev.deletedPhotoIds);
+        setCloudPhotos((prev) => prev.filter((p) => !deletedSet.has(p.id)));
+      }
+
+      if (ev.reportId !== safeCurrentId) return;
 
       const { merged, changed, affectedItemNumbers } =
         applyRemotePhotosEventToReport(reportRef.current, ev);
@@ -1158,24 +1241,29 @@ export default function App() {
         reportRef.current = merged;
         setReport(merged);
         setLastSyncedAt(ev.updatedAt || new Date().toISOString());
-        flashRemoteEditedItems(affectedItemNumbers, ev.editorName || 'Inspector');
-        const itemLabel =
-          affectedItemNumbers.length === 1
-            ? `Item #${affectedItemNumbers[0]}`
-            : `${affectedItemNumbers.length} items`;
-        setLastLiveActivity({
-          editorName: ev.editorName || 'Inspector',
-          summary:
+        if (!isInitialHydrate) {
+          flashRemoteEditedItems(
+            affectedItemNumbers,
+            ev.editorName || 'Inspector'
+          );
+          const itemLabel =
+            affectedItemNumbers.length === 1
+              ? `Item #${affectedItemNumbers[0]}`
+              : `${affectedItemNumbers.length} items`;
+          setLastLiveActivity({
+            editorName: ev.editorName || 'Inspector',
+            summary:
+              ev.action === 'delete'
+                ? `removed photo on ${itemLabel}`
+                : `updated photo on ${itemLabel}`,
+            at: ev.updatedAt || new Date().toISOString(),
+          });
+          showToast(
             ev.action === 'delete'
-              ? `removed photo on ${itemLabel}`
-              : `added photo on ${itemLabel}`,
-          at: ev.updatedAt || new Date().toISOString(),
-        });
-        showToast(
-          ev.action === 'delete'
-            ? `${ev.editorName || 'Inspector'} removed a photo on ${itemLabel}`
-            : `${ev.editorName || 'Inspector'} added a live photo on ${itemLabel}`
-        );
+              ? `${ev.editorName || 'Inspector'} removed a photo on ${itemLabel}`
+              : `${ev.editorName || 'Inspector'} updated photo proof on ${itemLabel}`
+          );
+        }
       }
     });
 
@@ -1240,10 +1328,7 @@ export default function App() {
             Boolean(collaboration.lastEditedByUid) &&
             collaboration.lastEditedByUid !== effectiveUid);
 
-        const isAtOrAboveVersion =
-          !prevCollab || collaboration.syncVersion >= prevCollab.syncVersion;
-
-        if (isFromOtherSession && isAtOrAboveVersion) {
+        if (isFromOtherSession) {
           const editorLabel =
             collaboration.lastEditedByName ||
             collaboration.ownerName ||
@@ -1413,6 +1498,81 @@ export default function App() {
       cancelled = true;
     };
   }, [authReady, effectiveUid, cloudReports]);
+
+  // Automatically hydrate the most recently updated online report on startup when the local draft is completely untouched/blank
+  useEffect(() => {
+    if (
+      !isHydrated ||
+      !authReady ||
+      autoHydratedLatestCloudReportRef.current ||
+      pendingPublicReportId ||
+      pendingShareLinkToken ||
+      pendingDirectReportId ||
+      hasUnsavedCloudChanges
+    ) {
+      return;
+    }
+    if (cloudReports.length === 0) return;
+
+    const current = reportRef.current;
+    const hasAnyLocalContent =
+      Boolean(current.meta.storeLocation.trim()) ||
+      Object.values(current.responses).some(
+        (r) =>
+          Boolean(r.complied) ||
+          Boolean(r.deviation.trim()) ||
+          Boolean(r.correctiveAction.trim()) ||
+          r.photos.length > 0
+      );
+
+    if (hasAnyLocalContent) {
+      autoHydratedLatestCloudReportRef.current = true;
+      return;
+    }
+
+    const latestCloud = cloudReports[0];
+    if (!latestCloud || latestCloud.id === current.id) {
+      autoHydratedLatestCloudReportRef.current = true;
+      return;
+    }
+
+    autoHydratedLatestCloudReportRef.current = true;
+    let cancelled = false;
+    void loadReportWithPhotosOnline(
+      effectiveUid,
+      latestCloud.id,
+      user?.email
+    )
+      .then((loaded) => {
+        if (cancelled || !loaded || hasUnsavedCloudChangesRef.current) return;
+        lastHistorySnapshotRef.current.set(
+          sanitizeId(loaded.report.id, 'insp'),
+          loaded.report
+        );
+        reportRef.current = loaded.report;
+        setReport(loaded.report);
+        setActiveCollaboration(loaded.collaboration);
+        setHasUnsavedCloudChanges(false);
+        setLastSyncedAt(loaded.report.updatedAt || new Date().toISOString());
+        setRemoteUpdateNotice(null);
+        resetDirtyTracker();
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isHydrated,
+    authReady,
+    cloudReports,
+    effectiveUid,
+    user?.email,
+    pendingPublicReportId,
+    pendingShareLinkToken,
+    pendingDirectReportId,
+    hasUnsavedCloudChanges,
+  ]);
 
   // Hydrate active draft, saved snapshots, photo vault & durable sync state on startup
   useEffect(() => {
@@ -4788,6 +4948,7 @@ export default function App() {
   };
 
   const handleCreateBlankForBranch = (branchName?: string) => {
+    autoHydratedLatestCloudReportRef.current = true;
     const fresh = createBlankInspectionForAccount();
     const cleanedBranch = branchName?.trim() || '';
     if (cleanedBranch) {

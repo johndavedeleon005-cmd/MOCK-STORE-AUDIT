@@ -51,7 +51,10 @@ import {
   normalizeUploadedPhotoFileName,
 } from './imageUtils';
 import { resolveCurrentAccountActorName } from './accountAuth';
-import { realtimeSync } from './realtimeSync';
+import {
+  isStaticHostEnvironment,
+  realtimeSync,
+} from './realtimeSync';
 
 export interface CloudReportSummary {
   id: string;
@@ -112,11 +115,14 @@ const ensuredReportIds = new Map<string, string>();
 let firestoreQuotaExhausted = !isFirestoreEnabled;
 // Session circuit-breaker when deployed on a static host (e.g., GitHub Pages / nginx)
 // where Express `/api/cloud/*` routes do not exist and return HTTP 405/404 or HTML.
-let serverCloudApiUnavailable = false;
+let serverCloudApiUnavailable = isStaticHostEnvironment();
 const serverCloudListeners = new Set<() => void>();
 
 function markServerCloudApiUnavailable(): void {
-  if (serverCloudApiUnavailable) return;
+  if (serverCloudApiUnavailable) {
+    realtimeSync.enableFirestoreMode();
+    return;
+  }
   serverCloudApiUnavailable = true;
   if (activeEventSource) {
     try {
@@ -126,9 +132,9 @@ function markServerCloudApiUnavailable(): void {
     }
     activeEventSource = null;
   }
-  realtimeSync.disable();
+  realtimeSync.enableFirestoreMode();
   console.info(
-    '[CloudSync] Static host detected (/api/cloud unavailable) — using Firebase Firestore directly for cloud sync.'
+    '[CloudSync] Static host detected (/api/cloud unavailable) — using Firebase Firestore directly for real-time cloud sync.'
   );
 }
 
@@ -1464,13 +1470,15 @@ export function subscribeToActiveReport(
   const safeReportId = sanitizeId(reportId, 'insp');
   let cancelled = false;
   let unsubFirestore: (() => void) | null = null;
+  let unsubFirestorePhotos: (() => void) | null = null;
 
   const refreshFromServer = async () => {
-    if (cancelled) return;
+    if (cancelled || serverCloudApiUnavailable) return;
     const res = await serverFetchSingleReport(safeReportId);
     if (cancelled || !res.exists || !res.data) return;
     const summary = mapDocToSummary(safeReportId, res.data, uid, userEmail);
     const collaboration = mapDocToCollaboration(res.data, uid, userEmail);
+    ensuredReportIds.set(`${uid}:${safeReportId}`, collaboration.ownerId);
     onUpdate({
       summary,
       collaboration,
@@ -1480,7 +1488,7 @@ export function subscribeToActiveReport(
   };
 
   const serverListener = () => {
-    if (!realtimeSync.isConnected()) {
+    if (!realtimeSync.isConnected() && !serverCloudApiUnavailable) {
       void refreshFromServer();
     }
   };
@@ -1502,6 +1510,7 @@ export function subscribeToActiveReport(
     };
     const summary = mapDocToSummary(safeReportId, rawWithEditor, uid, userEmail);
     const collaboration = mapDocToCollaboration(rawWithEditor, uid, userEmail);
+    ensuredReportIds.set(`${uid}:${safeReportId}`, collaboration.ownerId);
     onUpdate({
       summary,
       collaboration,
@@ -1515,6 +1524,7 @@ export function subscribeToActiveReport(
     if (!ev.exists || !ev.data) return;
     const summary = mapDocToSummary(safeReportId, ev.data, uid, userEmail);
     const collaboration = mapDocToCollaboration(ev.data, uid, userEmail);
+    ensuredReportIds.set(`${uid}:${safeReportId}`, collaboration.ownerId);
     onUpdate({
       summary,
       collaboration,
@@ -1523,9 +1533,9 @@ export function subscribeToActiveReport(
     });
   });
 
-  // Fallback poll only when WebSocket is disconnected
+  // Fallback poll only when WebSocket is disconnected and server API is available
   const activePollInterval = setInterval(() => {
-    if (!realtimeSync.isConnected()) {
+    if (!realtimeSync.isConnected() && !serverCloudApiUnavailable) {
       void refreshFromServer();
     }
   }, 10000);
@@ -1553,6 +1563,7 @@ export function subscribeToActiveReport(
                 uid,
                 userEmail
               );
+              ensuredReportIds.set(`${uid}:${safeReportId}`, collaboration.ownerId);
               onUpdate({
                 summary,
                 collaboration,
@@ -1568,6 +1579,7 @@ export function subscribeToActiveReport(
         const rawData = snap.data() as Record<string, unknown>;
         const summary = mapDocToSummary(snap.id, rawData, uid, userEmail);
         const collaboration = mapDocToCollaboration(rawData, uid, userEmail);
+        ensuredReportIds.set(`${uid}:${safeReportId}`, collaboration.ownerId);
         onUpdate({
           summary,
           collaboration,
@@ -1590,6 +1602,101 @@ export function subscribeToActiveReport(
         void refreshFromServer();
       }
     );
+
+    // Real-time Firestore photo subcollection streaming so photo uploads, caption edits,
+    // and deletions broadcast live across tabs/devices even on static hosts (GitHub Pages)
+    let isInitialPhotoSnapshot = true;
+    const photosColRef = collection(db, 'reports', safeReportId, 'photos');
+    unsubFirestorePhotos = onSnapshot(
+      photosColRef,
+      (photoSnap) => {
+        if (cancelled) return;
+        const changes = photoSnap.docChanges();
+        if (changes.length === 0) {
+          isInitialPhotoSnapshot = false;
+          return;
+        }
+
+        const isInitial = isInitialPhotoSnapshot;
+        isInitialPhotoSnapshot = false;
+
+        const allPhotoIds = photoSnap.docs.map((d) => d.id);
+        const addedOrModified: Array<{ id: string; data: Record<string, unknown> }> = [];
+        const deletedIds: string[] = [];
+        let remoteSessionId = isInitial ? 'initial-hydrate' : '';
+        let remoteEditorName = 'Inspector';
+
+        for (const change of changes) {
+          if (change.doc.metadata.hasPendingWrites) continue;
+          const pData = change.doc.data() as Record<string, unknown>;
+          const docSession =
+            typeof pData.lastEditedBySessionId === 'string'
+              ? pData.lastEditedBySessionId
+              : '';
+          const docEditor =
+            typeof pData.lastEditedByName === 'string' && pData.lastEditedByName.trim()
+              ? pData.lastEditedByName
+              : '';
+
+          if (!isInitial && docSession === CLIENT_SESSION_ID) {
+            continue;
+          }
+
+          if (docSession && !isInitial) {
+            remoteSessionId = docSession;
+          }
+          if (docEditor) {
+            remoteEditorName = docEditor;
+          }
+
+          if (change.type === 'added' || change.type === 'modified') {
+            addedOrModified.push({
+              id: change.doc.id,
+              data: pData,
+            });
+          } else if (change.type === 'removed') {
+            deletedIds.push(change.doc.id);
+          }
+        }
+
+        if (addedOrModified.length > 0) {
+          realtimeSync.emitPhotosUpdated({
+            reportId: safeReportId,
+            action: 'upsert',
+            sessionId: remoteSessionId,
+            editorName: remoteEditorName,
+            updatedAt: new Date().toISOString(),
+            photoIds: allPhotoIds,
+            addedPhotos: addedOrModified,
+          });
+        }
+
+        if (deletedIds.length > 0) {
+          realtimeSync.emitPhotosUpdated({
+            reportId: safeReportId,
+            action: 'delete',
+            sessionId: remoteSessionId,
+            editorName: remoteEditorName,
+            updatedAt: new Date().toISOString(),
+            photoIds: allPhotoIds,
+            deletedPhotoIds: deletedIds,
+          });
+        }
+      },
+      (error) => {
+        if (unsubFirestorePhotos) {
+          try {
+            unsubFirestorePhotos();
+          } catch {
+            // ignore
+          }
+          unsubFirestorePhotos = null;
+        }
+        if (isQuotaExceededError(error)) {
+          markFirestoreQuotaExhausted();
+        }
+      }
+    );
   }
 
   return () => {
@@ -1601,6 +1708,13 @@ export function subscribeToActiveReport(
     if (unsubFirestore) {
       try {
         unsubFirestore();
+      } catch {
+        // ignore
+      }
+    }
+    if (unsubFirestorePhotos) {
+      try {
+        unsubFirestorePhotos();
       } catch {
         // ignore
       }
@@ -1739,6 +1853,7 @@ export function uploadSinglePhotoImmediatelyOnline(
           syncVersion: 1,
           lastEditedByUid: uid,
           lastEditedByName: actorName,
+          lastEditedBySessionId: CLIENT_SESSION_ID,
           updatedAt: serverTimestamp(),
         });
         try {
@@ -1815,6 +1930,8 @@ export function uploadSinglePhotoImmediatelyOnline(
       inspectionDate,
       dataUrl,
       capturedAt,
+      lastEditedBySessionId: CLIENT_SESSION_ID,
+      lastEditedByName: actorName,
     });
 
     let plainPhotoData = buildPlainPhotoData(effectiveDataUrl);
@@ -2045,6 +2162,8 @@ export function updatePhotoCaptionOnline(
           doc(db, 'reports', safeReportId, 'photos', safePhotoId),
           {
             caption: cleanCaption,
+            lastEditedBySessionId: CLIENT_SESSION_ID,
+            lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -2096,6 +2215,8 @@ export function updatePhotosCaptionBatchOnline(
           doc(db, photosPath, safePhotoId),
           {
             caption: clampString(entry.caption, 500),
+            lastEditedBySessionId: CLIENT_SESSION_ID,
+            lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
             updatedAt: serverTimestamp(),
           },
           { merge: true }
@@ -2162,6 +2283,8 @@ async function syncDirtyPhotoMetadataForReport(
         plainData,
         fsData: {
           ...plainData,
+          lastEditedBySessionId: CLIENT_SESSION_ID,
+          lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
           updatedAt: serverTimestamp(),
         },
       });
@@ -3390,6 +3513,8 @@ export function deletePhotosBatchOnline(
           },
           photoIds: arrayRemove(...safePhotoIds),
           lastEditedByUid: uid,
+          lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
+          lastEditedBySessionId: CLIENT_SESSION_ID,
           updatedAt: serverTimestamp(),
         });
       }
