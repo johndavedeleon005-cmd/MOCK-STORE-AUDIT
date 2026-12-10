@@ -2,7 +2,9 @@ import {
   collection,
   deleteDoc,
   doc,
+  limit,
   onSnapshot,
+  query,
   setDoc,
 } from 'firebase/firestore';
 import { db, isFirestoreEnabled } from '../firebase';
@@ -129,10 +131,13 @@ class RealtimeSyncClient {
   private started = false;
   private reqCounter = 0;
   private firestoreMode = isStaticHostEnvironment();
+  private firestoreReadQuotaExhausted = false;
+  private firestoreWriteQuotaExhausted = false;
   private firestorePresenceUnsub: (() => void) | null = null;
   private firestoreHeartbeatTimer: number | null = null;
   private firestoreFocusDebounceTimer: number | null = null;
   private activeFirestoreRoomId: string | null = null;
+  private broadcastChannel: BroadcastChannel | null = null;
 
   private currentRoom: {
     reportId: string;
@@ -156,6 +161,21 @@ class RealtimeSyncClient {
 
   constructor() {
     if (typeof window !== 'undefined') {
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          this.broadcastChannel = new BroadcastChannel(
+            'iqaf005_public_cloud_channel'
+          );
+          this.broadcastChannel.onmessage = (event) => {
+            const msg = event.data as Record<string, unknown> | null;
+            if (!msg || typeof msg !== 'object') return;
+            this.handleMessage(msg);
+          };
+        } catch {
+          this.broadcastChannel = null;
+        }
+      }
+
       window.addEventListener('online', () => {
         if (this.firestoreMode) {
           const wasOffline = this.status !== 'connected';
@@ -198,7 +218,12 @@ class RealtimeSyncClient {
       });
 
       const cleanupPresence = () => {
-        if (this.currentRoom && isFirestoreEnabled) {
+        if (
+          this.currentRoom &&
+          this.firestoreMode &&
+          isFirestoreEnabled &&
+          !this.firestoreWriteQuotaExhausted
+        ) {
           const { reportId, sessionId } = this.currentRoom;
           if (reportId && sessionId) {
             void deleteDoc(
@@ -209,6 +234,39 @@ class RealtimeSyncClient {
       };
       window.addEventListener('pagehide', cleanupPresence);
       window.addEventListener('beforeunload', cleanupPresence);
+    }
+  }
+
+  public broadcastCrossTabMessage(payload: Record<string, unknown>): void {
+    if (!this.broadcastChannel) return;
+    try {
+      this.broadcastChannel.postMessage(payload);
+    } catch {
+      // ignore
+    }
+  }
+
+  public setFirestoreQuotaState(opts: {
+    readExhausted?: boolean;
+    writeExhausted?: boolean;
+  }): void {
+    if (typeof opts.readExhausted === 'boolean') {
+      this.firestoreReadQuotaExhausted = opts.readExhausted;
+      if (opts.readExhausted && this.firestorePresenceUnsub) {
+        try {
+          this.firestorePresenceUnsub();
+        } catch {
+          // ignore
+        }
+        this.firestorePresenceUnsub = null;
+      }
+    }
+    if (typeof opts.writeExhausted === 'boolean') {
+      this.firestoreWriteQuotaExhausted = opts.writeExhausted;
+      if (opts.writeExhausted && this.firestoreHeartbeatTimer !== null) {
+        window.clearInterval(this.firestoreHeartbeatTimer);
+        this.firestoreHeartbeatTimer = null;
+      }
     }
   }
 
@@ -353,7 +411,23 @@ class RealtimeSyncClient {
   }
 
   private syncFirestorePresenceNow(): void {
-    if (!isFirestoreEnabled || !this.currentRoom) return;
+    if (!this.currentRoom) return;
+    const localSelf = this.buildLocalPresenceEntry();
+    if (localSelf) {
+      this.broadcastCrossTabMessage({
+        type: 'presence:update',
+        reportId: this.currentRoom.reportId,
+        inspectors: [localSelf],
+      });
+    }
+    if (
+      !this.firestoreMode ||
+      !isFirestoreEnabled ||
+      this.firestoreWriteQuotaExhausted ||
+      this.firestoreReadQuotaExhausted
+    ) {
+      return;
+    }
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
     const room = this.currentRoom;
     const presenceRef = doc(
@@ -376,7 +450,12 @@ class RealtimeSyncClient {
       lastSeenAt: nowIso,
       lastSeenMs: Date.now(),
     };
-    void setDoc(presenceRef, payload, { merge: true }).catch(() => undefined);
+    void setDoc(presenceRef, payload, { merge: true }).catch((err) => {
+      const msg = String(err?.message || err || '').toLowerCase();
+      if (msg.includes('quota') || msg.includes('resource-exhausted')) {
+        this.setFirestoreQuotaState({ writeExhausted: true });
+      }
+    });
   }
 
   private ensureFirestoreRoomPresence(): void {
@@ -385,15 +464,24 @@ class RealtimeSyncClient {
     if (localSelf && this.currentPresence.length === 0) {
       this.notifyPresenceListeners([localSelf]);
     }
-    if (!isFirestoreEnabled) return;
+    if (
+      !this.firestoreMode ||
+      !isFirestoreEnabled ||
+      this.firestoreReadQuotaExhausted
+    ) {
+      return;
+    }
 
     const targetReportId = this.currentRoom.reportId;
     this.syncFirestorePresenceNow();
 
-    if (this.firestoreHeartbeatTimer === null) {
+    if (
+      this.firestoreHeartbeatTimer === null &&
+      !this.firestoreWriteQuotaExhausted
+    ) {
       this.firestoreHeartbeatTimer = window.setInterval(() => {
         this.syncFirestorePresenceNow();
-      }, 35_000);
+      }, 60_000);
     }
 
     if (
@@ -410,7 +498,10 @@ class RealtimeSyncClient {
     this.activeFirestoreRoomId = targetReportId;
 
     try {
-      const colRef = collection(db, 'reports', targetReportId, 'presence');
+      const colRef = query(
+        collection(db, 'reports', targetReportId, 'presence'),
+        limit(25)
+      );
       this.firestorePresenceUnsub = onSnapshot(
         colRef,
         (snap) => {
@@ -451,8 +542,11 @@ class RealtimeSyncClient {
 
           this.notifyPresenceListeners(Array.from(bySession.values()));
         },
-        () => {
-          // If collection read fails, still show local inspector presence
+        (err) => {
+          const msg = String(err?.message || err || '').toLowerCase();
+          if (msg.includes('quota') || msg.includes('resource-exhausted')) {
+            this.setFirestoreQuotaState({ readExhausted: true });
+          }
           const selfEntry = this.buildLocalPresenceEntry();
           if (selfEntry) {
             this.notifyPresenceListeners([selfEntry]);
@@ -552,7 +646,6 @@ class RealtimeSyncClient {
           window.clearInterval(this.pingTimer);
           this.pingTimer = null;
         }
-        // Fail any in-flight WS acks immediately so callers can fall back to HTTP/Firestore cleanly
         for (const [reqId, pending] of Array.from(this.pendingAcks.entries())) {
           window.clearTimeout(pending.timer);
           pending.resolve(null);
@@ -621,6 +714,16 @@ class RealtimeSyncClient {
     }
   }
 
+  public emitLibraryEvent(ev: LibrarySyncEvent): void {
+    for (const cb of Array.from(this.libraryListeners)) {
+      try {
+        cb(ev);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   private handleMessage(msg: Record<string, unknown>): void {
     const type = typeof msg.type === 'string' ? msg.type : '';
 
@@ -648,10 +751,27 @@ class RealtimeSyncClient {
     if (type === 'presence:update') {
       const reportId = typeof msg.reportId === 'string' ? msg.reportId : '';
       if (this.currentRoom && reportId === this.currentRoom.reportId) {
-        const list = Array.isArray(msg.inspectors)
+        const incoming = Array.isArray(msg.inspectors)
           ? (msg.inspectors as LiveInspectorPresence[])
           : [];
-        this.notifyPresenceListeners(list);
+        if (this.firestoreMode) {
+          const bySession = new Map<string, LiveInspectorPresence>();
+          for (const p of this.currentPresence) {
+            bySession.set(p.sessionId, p);
+          }
+          const selfEntry = this.buildLocalPresenceEntry();
+          if (selfEntry) {
+            bySession.set(selfEntry.sessionId, selfEntry);
+          }
+          for (const p of incoming) {
+            if (p && p.sessionId) {
+              bySession.set(p.sessionId, p);
+            }
+          }
+          this.notifyPresenceListeners(Array.from(bySession.values()));
+        } else {
+          this.notifyPresenceListeners(incoming);
+        }
       }
       return;
     }
@@ -744,13 +864,7 @@ class RealtimeSyncClient {
             ? (msg.data as Record<string, unknown>)
             : undefined,
       };
-      for (const cb of Array.from(this.libraryListeners)) {
-        try {
-          cb(ev);
-        } catch {
-          // ignore
-        }
-      }
+      this.emitLibraryEvent(ev);
     }
   }
 
@@ -766,7 +880,14 @@ class RealtimeSyncClient {
     const prevSessionId = this.currentRoom?.sessionId;
     const sameRoom = prevReportId === reportId;
 
-    if (!sameRoom && prevReportId && prevSessionId && isFirestoreEnabled) {
+    if (
+      !sameRoom &&
+      prevReportId &&
+      prevSessionId &&
+      this.firestoreMode &&
+      isFirestoreEnabled &&
+      !this.firestoreWriteQuotaExhausted
+    ) {
       void deleteDoc(
         doc(db, 'reports', prevReportId, 'presence', prevSessionId)
       ).catch(() => undefined);
@@ -788,7 +909,7 @@ class RealtimeSyncClient {
       this.notifyPresenceListeners(selfEntry ? [selfEntry] : []);
     }
 
-    if (this.firestoreMode || isFirestoreEnabled) {
+    if (this.firestoreMode) {
       this.ensureFirestoreRoomPresence();
     }
 
@@ -815,7 +936,6 @@ class RealtimeSyncClient {
       activeSectionCode,
     };
 
-    // Update local presence entry immediately
     const updatedList = this.currentPresence.map((p) =>
       p.sessionId === this.currentRoom?.sessionId
         ? {
@@ -835,14 +955,14 @@ class RealtimeSyncClient {
       activeSectionCode,
     });
 
-    if (this.firestoreMode || isFirestoreEnabled) {
+    if (this.firestoreMode) {
       if (this.firestoreFocusDebounceTimer !== null) {
         window.clearTimeout(this.firestoreFocusDebounceTimer);
       }
       this.firestoreFocusDebounceTimer = window.setTimeout(() => {
         this.firestoreFocusDebounceTimer = null;
         this.syncFirestorePresenceNow();
-      }, 350);
+      }, 450);
     }
   }
 

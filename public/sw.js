@@ -1,7 +1,9 @@
-const CACHE_NAME = 'iqaf005-app-shell-v11';
+const CACHE_NAME = 'iqaf005-app-shell-v12';
 
 const getShellRootUrl = () => new URL('./', self.registration.scope).href;
 const getFaviconUrl = () => new URL('./favicon.ico', self.registration.scope).href;
+const getCloudSeedUrl = () =>
+  new URL('./cloud-reports-seed.json', self.registration.scope).href;
 
 let lastNavigationSource = 'network';
 let lastCachedAt = null;
@@ -25,7 +27,7 @@ self.addEventListener('install', (event) => {
     (async () => {
       try {
         const cache = await caches.open(CACHE_NAME);
-        const urls = [getShellRootUrl(), getFaviconUrl()];
+        const urls = [getShellRootUrl(), getFaviconUrl(), getCloudSeedUrl()];
         await Promise.allSettled(
           urls.map(async (url) => {
             const res = await fetch(url, { cache: 'no-cache' });

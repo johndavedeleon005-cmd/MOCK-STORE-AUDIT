@@ -98,7 +98,11 @@ export const googleProvider = new GoogleAuthProvider();
 WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-if (isFirestoreEnabled) {
+if (
+  isFirestoreEnabled &&
+  typeof window !== 'undefined' &&
+  !window.location.hostname.toLowerCase().endsWith('.github.io')
+) {
   void (async function testConnection() {
     try {
       await getDocFromServer(doc(db, 'test', 'connection'));

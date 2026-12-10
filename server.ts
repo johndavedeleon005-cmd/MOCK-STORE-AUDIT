@@ -311,11 +311,17 @@ function sanitizePlainObject(
 
 const DATA_DIR = path.join(os.tmpdir(), 'iqaf005-cloud-data');
 const CLOUD_DB_FILE = path.join(DATA_DIR, 'cloud-db.json');
+const PUBLIC_SEED_FILE = path.join(__dirname, 'public', 'cloud-reports-seed.json');
 
 function loadCloudStore(): ServerCloudStore {
   try {
-    if (fs.existsSync(CLOUD_DB_FILE)) {
-      const raw = fs.readFileSync(CLOUD_DB_FILE, 'utf8');
+    const sourceFile = fs.existsSync(CLOUD_DB_FILE)
+      ? CLOUD_DB_FILE
+      : fs.existsSync(PUBLIC_SEED_FILE)
+        ? PUBLIC_SEED_FILE
+        : null;
+    if (sourceFile) {
+      const raw = fs.readFileSync(sourceFile, 'utf8');
       const parsed = JSON.parse(raw) as Partial<ServerCloudStore>;
       const photos =
         parsed.photos && typeof parsed.photos === 'object' ? parsed.photos : {};
@@ -623,9 +629,17 @@ function persistCloudStoreSync(): void {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
+    const serialized = JSON.stringify(cloudStore);
     const tmpFile = `${CLOUD_DB_FILE}.tmp`;
-    fs.writeFileSync(tmpFile, JSON.stringify(cloudStore), 'utf8');
+    fs.writeFileSync(tmpFile, serialized, 'utf8');
     fs.renameSync(tmpFile, CLOUD_DB_FILE);
+
+    const publicDir = path.dirname(PUBLIC_SEED_FILE);
+    if (fs.existsSync(publicDir)) {
+      const tmpSeed = `${PUBLIC_SEED_FILE}.tmp`;
+      fs.writeFileSync(tmpSeed, serialized, 'utf8');
+      fs.renameSync(tmpSeed, PUBLIC_SEED_FILE);
+    }
   } catch (err) {
     console.error('[CloudStore] Failed to persist cloud store:', err);
   }
@@ -1196,6 +1210,24 @@ async function startServer() {
         broadcastRoomPresence(prevRoom);
       }
     });
+  });
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    res.setHeader(
+      'Access-Control-Allow-Methods',
+      'GET, POST, PUT, PATCH, DELETE, OPTIONS'
+    );
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Requested-With'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
   });
 
   app.use(express.json({ limit: '35mb' }));

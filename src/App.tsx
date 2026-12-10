@@ -1574,6 +1574,84 @@ export default function App() {
     hasUnsavedCloudChanges,
   ]);
 
+  const autoPromotedLocalReportIdsRef = useRef<Set<string>>(new Set());
+
+  // Automatically promote any local-only reports into the Public Cloud so every report across
+  // all devices is available in the Public Cloud (both run.app and github.io)
+  useEffect(() => {
+    if (!isHydrated || !authReady || isNetworkOffline) return;
+
+    const cloudIdSet = new Set(
+      cloudReports.map((r) => sanitizeId(r.id, 'insp'))
+    );
+    const candidates: InspectionReport[] = [];
+
+    for (const localRep of localReports) {
+      const safeId = sanitizeId(localRep.id, 'insp');
+      if (
+        !cloudIdSet.has(safeId) &&
+        !autoPromotedLocalReportIdsRef.current.has(safeId)
+      ) {
+        candidates.push(localRep);
+      }
+    }
+
+    const activeRep = reportRef.current;
+    const safeActiveId = sanitizeId(activeRep.id, 'insp');
+    const activeHasContent =
+      Boolean(activeRep.meta.storeLocation.trim()) ||
+      Object.values(activeRep.responses).some(
+        (r) =>
+          Boolean(r.complied) ||
+          Boolean(r.deviation.trim()) ||
+          Boolean(r.correctiveAction.trim()) ||
+          r.photos.length > 0
+      );
+    if (
+      activeHasContent &&
+      !cloudIdSet.has(safeActiveId) &&
+      !autoPromotedLocalReportIdsRef.current.has(safeActiveId) &&
+      !candidates.some((c) => sanitizeId(c.id, 'insp') === safeActiveId)
+    ) {
+      candidates.push(activeRep);
+    }
+
+    if (candidates.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const candidate of candidates) {
+        if (cancelled) break;
+        const safeId = sanitizeId(candidate.id, 'insp');
+        autoPromotedLocalReportIdsRef.current.add(safeId);
+        try {
+          await saveReportOnline(effectiveUid, candidate, {
+            actorName:
+              candidate.meta.inspectedBy.trim() ||
+              resolveCurrentAccountActorName(activeAccount, user),
+            reportOwnerId: effectiveUid,
+            nextSyncVersion: 1,
+          });
+        } catch {
+          autoPromotedLocalReportIdsRef.current.delete(safeId);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isHydrated,
+    authReady,
+    isNetworkOffline,
+    localReports,
+    cloudReports,
+    effectiveUid,
+    activeAccount,
+    user,
+  ]);
+
   // Hydrate active draft, saved snapshots, photo vault & durable sync state on startup
   useEffect(() => {
     let cancelled = false;

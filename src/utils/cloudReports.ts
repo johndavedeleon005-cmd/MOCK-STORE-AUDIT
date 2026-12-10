@@ -7,6 +7,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   serverTimestamp,
@@ -111,12 +112,173 @@ const reportWriteQueues = new Map<string, Promise<unknown>>();
 // Cache of `${uid}:${reportId}` -> confirmed server ownerId for reports verified to exist online
 const ensuredReportIds = new Map<string, string>();
 
-// Session circuit-breaker when Firestore is not provisioned, unreachable, or Spark quota is exhausted
+// Session circuit-breakers separating Firestore write quota from read quota so a read quota limit
+// never disables Firestore writes, and vice-versa.
 let firestoreQuotaExhausted = !isFirestoreEnabled;
+let firestoreReadQuotaExhausted = !isFirestoreEnabled;
 // Session circuit-breaker when deployed on a static host (e.g., GitHub Pages / nginx)
 // where Express `/api/cloud/*` routes do not exist and return HTTP 405/404 or HTML.
 let serverCloudApiUnavailable = isStaticHostEnvironment();
 const serverCloudListeners = new Set<() => void>();
+
+interface PublicCloudSeedState {
+  reports: Record<string, Record<string, unknown>>;
+  photos: Record<string, Record<string, Record<string, unknown>>>;
+  vaultPhotos: Record<string, { reportId: string; data: Record<string, unknown> }>;
+  shareLinks: Record<string, Record<string, unknown>>;
+  history: Record<string, Record<string, Record<string, unknown>>>;
+}
+
+const PUBLIC_CLOUD_MIRROR_STORAGE_KEY = 'iqaf005_public_cloud_mirror_v1';
+
+const publicCloudSeedMirror: PublicCloudSeedState = {
+  reports: {},
+  photos: {},
+  vaultPhotos: {},
+  shareLinks: {},
+  history: {},
+};
+
+let publicCloudSeedLoaded = false;
+let publicCloudSeedLoadingPromise: Promise<void> | null = null;
+
+function mergeIntoPublicCloudMirror(source: Partial<PublicCloudSeedState>): void {
+  if (source.reports && typeof source.reports === 'object') {
+    for (const [rId, rData] of Object.entries(source.reports)) {
+      if (!rData || typeof rData !== 'object') continue;
+      const existing = publicCloudSeedMirror.reports[rId];
+      const existingUpdated = String(existing?.updatedAt ?? '');
+      const incomingUpdated = String((rData as Record<string, unknown>).updatedAt ?? '');
+      if (!existing || incomingUpdated >= existingUpdated) {
+        publicCloudSeedMirror.reports[rId] = {
+          ...(existing ?? {}),
+          ...(rData as Record<string, unknown>),
+        };
+      }
+    }
+  }
+  if (source.photos && typeof source.photos === 'object') {
+    for (const [rId, photoMap] of Object.entries(source.photos)) {
+      if (!photoMap || typeof photoMap !== 'object') continue;
+      if (!publicCloudSeedMirror.photos[rId]) {
+        publicCloudSeedMirror.photos[rId] = {};
+      }
+      for (const [pId, pData] of Object.entries(photoMap)) {
+        if (!pData || typeof pData !== 'object') continue;
+        publicCloudSeedMirror.photos[rId][pId] = {
+          ...(publicCloudSeedMirror.photos[rId][pId] ?? {}),
+          ...(pData as Record<string, unknown>),
+        };
+      }
+    }
+  }
+  if (source.vaultPhotos && typeof source.vaultPhotos === 'object') {
+    for (const [pId, entry] of Object.entries(source.vaultPhotos)) {
+      if (!entry || typeof entry !== 'object') continue;
+      publicCloudSeedMirror.vaultPhotos[pId] = entry as {
+        reportId: string;
+        data: Record<string, unknown>;
+      };
+    }
+  }
+  if (source.shareLinks && typeof source.shareLinks === 'object') {
+    for (const [sId, sData] of Object.entries(source.shareLinks)) {
+      if (!sData || typeof sData !== 'object') continue;
+      publicCloudSeedMirror.shareLinks[sId] = {
+        ...(publicCloudSeedMirror.shareLinks[sId] ?? {}),
+        ...(sData as Record<string, unknown>),
+      };
+    }
+  }
+  if (source.history && typeof source.history === 'object') {
+    for (const [rId, histMap] of Object.entries(source.history)) {
+      if (!histMap || typeof histMap !== 'object') continue;
+      if (!publicCloudSeedMirror.history[rId]) {
+        publicCloudSeedMirror.history[rId] = {};
+      }
+      for (const [hId, hData] of Object.entries(histMap)) {
+        if (!hData || typeof hData !== 'object') continue;
+        publicCloudSeedMirror.history[rId][hId] = hData as Record<string, unknown>;
+      }
+    }
+  }
+}
+
+function persistPublicCloudSeedMirror(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    // Store reports, shareLinks, and history in localStorage mirror (along with photos if within quota)
+    localStorage.setItem(
+      PUBLIC_CLOUD_MIRROR_STORAGE_KEY,
+      JSON.stringify(publicCloudSeedMirror)
+    );
+  } catch {
+    try {
+      // If photo base64 strings exceed localStorage 5MB limit, persist reports/shareLinks/history + lightweight photo metadata
+      const compact: PublicCloudSeedState = {
+        reports: publicCloudSeedMirror.reports,
+        photos: {},
+        vaultPhotos: {},
+        shareLinks: publicCloudSeedMirror.shareLinks,
+        history: publicCloudSeedMirror.history,
+      };
+      localStorage.setItem(
+        PUBLIC_CLOUD_MIRROR_STORAGE_KEY,
+        JSON.stringify(compact)
+      );
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (ev) => {
+    if (ev.key === PUBLIC_CLOUD_MIRROR_STORAGE_KEY && ev.newValue) {
+      try {
+        const parsed = JSON.parse(ev.newValue) as Partial<PublicCloudSeedState>;
+        mergeIntoPublicCloudMirror(parsed);
+        notifyServerCloudListeners();
+      } catch {
+        // ignore
+      }
+    }
+  });
+}
+
+async function ensurePublicCloudSeedLoaded(): Promise<void> {
+  if (publicCloudSeedLoaded) return;
+  if (publicCloudSeedLoadingPromise) return publicCloudSeedLoadingPromise;
+
+  publicCloudSeedLoadingPromise = (async () => {
+    if (typeof window !== 'undefined') {
+      try {
+        const rawLocal = localStorage.getItem(PUBLIC_CLOUD_MIRROR_STORAGE_KEY);
+        if (rawLocal) {
+          const parsedLocal = JSON.parse(rawLocal) as Partial<PublicCloudSeedState>;
+          mergeIntoPublicCloudMirror(parsedLocal);
+        }
+      } catch {
+        // ignore local parse errors
+      }
+
+      try {
+        const seedRes = await fetch('./cloud-reports-seed.json', {
+          cache: 'no-cache',
+        });
+        if (seedRes.ok && !isStaticHostApiResponse(seedRes)) {
+          const seedJson = (await seedRes.json()) as Partial<PublicCloudSeedState>;
+          mergeIntoPublicCloudMirror(seedJson);
+        }
+      } catch {
+        // ignore fetch errors when offline
+      }
+    }
+    publicCloudSeedLoaded = true;
+  })();
+
+  return publicCloudSeedLoadingPromise;
+}
 
 function markServerCloudApiUnavailable(): void {
   if (serverCloudApiUnavailable) {
@@ -134,7 +296,7 @@ function markServerCloudApiUnavailable(): void {
   }
   realtimeSync.enableFirestoreMode();
   console.info(
-    '[CloudSync] Static host detected (/api/cloud unavailable) — using Firebase Firestore directly for real-time cloud sync.'
+    '[CloudSync] Static host detected (/api/cloud unavailable) — using Firebase Firestore + Public Cloud Seed Mirror for real-time cloud sync.'
   );
 }
 
@@ -219,11 +381,23 @@ function isFirestoreUnavailableError(error: unknown): boolean {
   );
 }
 
+function markFirestoreReadQuotaExhausted(): void {
+  if (!firestoreReadQuotaExhausted) {
+    firestoreReadQuotaExhausted = true;
+    realtimeSync.setFirestoreQuotaState({ readExhausted: true });
+    console.info(
+      '[CloudSync] Firestore read quota reached — using Public Cloud Seed Mirror / Server Cloud SQL for reads while keeping Firestore writes enabled.'
+    );
+  }
+  notifyServerCloudListeners();
+}
+
 function markFirestoreQuotaExhausted(): void {
   if (!firestoreQuotaExhausted) {
     firestoreQuotaExhausted = true;
+    realtimeSync.setFirestoreQuotaState({ writeExhausted: true });
     console.info(
-      '[CloudSync] Switched online sync exclusively to server Cloud SQL database (/api/cloud).'
+      '[CloudSync] Switched online write sync to Public Cloud Mirror / Server Cloud SQL database.'
     );
   }
   notifyServerCloudListeners();
@@ -239,23 +413,182 @@ function notifyServerCloudListeners(): void {
   }
 }
 
+function getMirrorAllReports(): Array<{ id: string; data: Record<string, unknown> }> {
+  return Object.entries(publicCloudSeedMirror.reports).map(([id, data]) => ({
+    id,
+    data,
+  }));
+}
+
+function getMirrorSingleReport(reportId: string): {
+  exists: boolean;
+  id: string;
+  data: Record<string, unknown> | null;
+  photos: Array<{ id: string; data: Record<string, unknown> }>;
+} {
+  const data = publicCloudSeedMirror.reports[reportId] ?? null;
+  const photosMap = publicCloudSeedMirror.photos[reportId] ?? {};
+  const photos = Object.entries(photosMap).map(([id, pData]) => ({
+    id,
+    data: pData,
+  }));
+  return {
+    exists: Boolean(data),
+    id: reportId,
+    data,
+    photos,
+  };
+}
+
+function applyReportUpsertToMirror(
+  reportId: string,
+  payload: {
+    data: Record<string, unknown>;
+    merge?: boolean;
+    unionPhotoIds?: string[];
+    removePhotoIds?: string[];
+    unionSharedWithEmails?: string[];
+    removeSharedWithEmails?: string[];
+    unionEditorEmails?: string[];
+    removeEditorEmails?: string[];
+    sessionId?: string;
+    editorName?: string;
+  }
+): { syncVersion: number; updatedAt: string; nextRecord: Record<string, unknown> } {
+  const existing = publicCloudSeedMirror.reports[reportId] ?? {};
+  const incoming = payload.data ?? {};
+  const isMerge = payload.merge !== false;
+  const nowIso = new Date().toISOString();
+  const base: Record<string, unknown> = isMerge ? { ...existing } : {};
+
+  for (const [k, v] of Object.entries(incoming)) {
+    if (
+      isMerge &&
+      (k === 'responses' || k === 'signOffs' || k === 'stats') &&
+      v &&
+      typeof v === 'object' &&
+      !Array.isArray(v) &&
+      base[k] &&
+      typeof base[k] === 'object' &&
+      !Array.isArray(base[k])
+    ) {
+      base[k] = {
+        ...(base[k] as Record<string, unknown>),
+        ...(v as Record<string, unknown>),
+      };
+    } else {
+      base[k] = v;
+    }
+  }
+
+  const mergeStringSet = (
+    current: unknown,
+    incomingArr: unknown,
+    unionArr?: unknown,
+    removeArr?: unknown
+  ): string[] => {
+    const baseArr = Array.isArray(incomingArr)
+      ? incomingArr.map(String)
+      : Array.isArray(current)
+        ? current.map(String)
+        : [];
+    const set = new Set<string>(baseArr);
+    if (Array.isArray(unionArr)) {
+      for (const item of unionArr) {
+        if (typeof item === 'string' && item) set.add(item);
+      }
+    }
+    if (Array.isArray(removeArr)) {
+      for (const item of removeArr) {
+        if (typeof item === 'string') set.delete(item);
+      }
+    }
+    return Array.from(set);
+  };
+
+  if (
+    payload.unionPhotoIds ||
+    payload.removePhotoIds ||
+    incoming.photoIds !== undefined ||
+    existing.photoIds !== undefined
+  ) {
+    base.photoIds = mergeStringSet(
+      existing.photoIds,
+      incoming.photoIds,
+      payload.unionPhotoIds,
+      payload.removePhotoIds
+    );
+  }
+
+  if (
+    payload.unionSharedWithEmails ||
+    payload.removeSharedWithEmails ||
+    incoming.sharedWithEmails !== undefined ||
+    existing.sharedWithEmails !== undefined
+  ) {
+    base.sharedWithEmails = mergeStringSet(
+      existing.sharedWithEmails,
+      incoming.sharedWithEmails,
+      payload.unionSharedWithEmails,
+      payload.removeSharedWithEmails
+    );
+  }
+
+  if (
+    payload.unionEditorEmails ||
+    payload.removeEditorEmails ||
+    incoming.editorEmails !== undefined ||
+    existing.editorEmails !== undefined
+  ) {
+    base.editorEmails = mergeStringSet(
+      existing.editorEmails,
+      incoming.editorEmails,
+      payload.unionEditorEmails,
+      payload.removeEditorEmails
+    );
+  }
+
+  const prevVersion = Number(existing.syncVersion ?? 0);
+  const incomingVersion = Number(incoming.syncVersion ?? 0);
+  const nextSyncVersion = Math.max(prevVersion + 1, incomingVersion, 1);
+
+  base.syncVersion = nextSyncVersion;
+  if (!base.createdAt) {
+    base.createdAt = existing.createdAt ?? nowIso;
+  }
+  base.updatedAt = nowIso;
+
+  publicCloudSeedMirror.reports[reportId] = base;
+  persistPublicCloudSeedMirror();
+  return { syncVersion: nextSyncVersion, updatedAt: nowIso, nextRecord: base };
+}
+
 async function serverFetchAllReports(): Promise<
   Array<{ id: string; data: Record<string, unknown> }>
 > {
-  if (serverCloudApiUnavailable) return [];
+  await ensurePublicCloudSeedLoaded();
+  if (serverCloudApiUnavailable) {
+    return getMirrorAllReports();
+  }
   try {
     const res = await fetch('/api/cloud/reports');
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return [];
+      return getMirrorAllReports();
     }
-    if (!res.ok) return [];
+    if (!res.ok) return getMirrorAllReports();
     const json = (await res.json()) as {
       reports?: Array<{ id: string; data: Record<string, unknown> }>;
     };
-    return Array.isArray(json.reports) ? json.reports : [];
+    const serverList = Array.isArray(json.reports) ? json.reports : [];
+    for (const item of serverList) {
+      if (item && item.id && item.data) {
+        publicCloudSeedMirror.reports[item.id] = item.data;
+      }
+    }
+    return getMirrorAllReports();
   } catch {
-    return [];
+    return getMirrorAllReports();
   }
 }
 
@@ -265,8 +598,9 @@ async function serverFetchSingleReport(reportId: string): Promise<{
   data: Record<string, unknown> | null;
   photos: Array<{ id: string; data: Record<string, unknown> }>;
 }> {
+  await ensurePublicCloudSeedLoaded();
   if (serverCloudApiUnavailable) {
-    return { exists: false, id: reportId, data: null, photos: [] };
+    return getMirrorSingleReport(reportId);
   }
   try {
     const res = await fetch(
@@ -274,10 +608,10 @@ async function serverFetchSingleReport(reportId: string): Promise<{
     );
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return { exists: false, id: reportId, data: null, photos: [] };
+      return getMirrorSingleReport(reportId);
     }
     if (!res.ok) {
-      return { exists: false, id: reportId, data: null, photos: [] };
+      return getMirrorSingleReport(reportId);
     }
     const json = (await res.json()) as {
       exists?: boolean;
@@ -285,14 +619,28 @@ async function serverFetchSingleReport(reportId: string): Promise<{
       data?: Record<string, unknown> | null;
       photos?: Array<{ id: string; data: Record<string, unknown> }>;
     };
-    return {
-      exists: Boolean(json.exists && json.data),
-      id: json.id || reportId,
-      data: json.data ?? null,
-      photos: Array.isArray(json.photos) ? json.photos : [],
-    };
+    if (json.exists && json.data) {
+      publicCloudSeedMirror.reports[reportId] = json.data;
+      if (Array.isArray(json.photos)) {
+        if (!publicCloudSeedMirror.photos[reportId]) {
+          publicCloudSeedMirror.photos[reportId] = {};
+        }
+        for (const p of json.photos) {
+          if (p && p.id && p.data) {
+            publicCloudSeedMirror.photos[reportId][p.id] = p.data;
+          }
+        }
+      }
+      return {
+        exists: true,
+        id: json.id || reportId,
+        data: json.data,
+        photos: Array.isArray(json.photos) ? json.photos : [],
+      };
+    }
+    return getMirrorSingleReport(reportId);
   } catch {
-    return { exists: false, id: reportId, data: null, photos: [] };
+    return getMirrorSingleReport(reportId);
   }
 }
 
@@ -398,13 +746,40 @@ async function serverUpsertReport(
 ): Promise<
   ServerRequestResult & { syncVersion?: number; updatedAt?: string }
 > {
-  if (serverCloudApiUnavailable) {
-    return { ok: false, status: 405, error: 'Static host (using Firestore)' };
-  }
+  await ensurePublicCloudSeedLoaded();
   const enriched = {
     ...payload,
     sessionId: payload.sessionId || CLIENT_SESSION_ID,
   };
+  const mirrorRes = applyReportUpsertToMirror(reportId, enriched);
+
+  if (serverCloudApiUnavailable) {
+    realtimeSync.broadcastCrossTabMessage({
+      type: 'report_delta',
+      reportId,
+      sessionId: enriched.sessionId,
+      editorName:
+        enriched.editorName ||
+        String(mirrorRes.nextRecord.lastEditedByName ?? 'Inspector'),
+      syncVersion: mirrorRes.syncVersion,
+      updatedAt: mirrorRes.updatedAt,
+      data: mirrorRes.nextRecord,
+    });
+    realtimeSync.broadcastCrossTabMessage({
+      type: 'report_updated',
+      reportId,
+      syncVersion: mirrorRes.syncVersion,
+      updatedAt: mirrorRes.updatedAt,
+      data: mirrorRes.nextRecord,
+    });
+    notifyServerCloudListeners();
+    return {
+      ok: true,
+      status: 200,
+      syncVersion: mirrorRes.syncVersion,
+      updatedAt: mirrorRes.updatedAt,
+    };
+  }
 
   const serializedBody = JSON.stringify(enriched);
 
@@ -437,10 +812,12 @@ async function serverUpsertReport(
       );
       if (isStaticHostApiResponse(res)) {
         markServerCloudApiUnavailable();
+        notifyServerCloudListeners();
         return {
-          ok: false,
-          status: res.status,
-          error: await extractHttpErrorText(res),
+          ok: true,
+          status: 200,
+          syncVersion: mirrorRes.syncVersion,
+          updatedAt: mirrorRes.updatedAt,
         };
       }
       if (res.ok) {
@@ -503,7 +880,20 @@ async function serverUpsertReport(
 }
 
 async function serverDeleteReport(reportId: string): Promise<boolean> {
-  if (serverCloudApiUnavailable) return false;
+  await ensurePublicCloudSeedLoaded();
+  delete publicCloudSeedMirror.reports[reportId];
+  delete publicCloudSeedMirror.photos[reportId];
+  delete publicCloudSeedMirror.history[reportId];
+  persistPublicCloudSeedMirror();
+
+  if (serverCloudApiUnavailable) {
+    realtimeSync.broadcastCrossTabMessage({
+      type: 'report_deleted',
+      reportId,
+    });
+    notifyServerCloudListeners();
+    return true;
+  }
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(reportId)}`,
@@ -513,7 +903,8 @@ async function serverDeleteReport(reportId: string): Promise<boolean> {
     );
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return false;
+      notifyServerCloudListeners();
+      return true;
     }
     if (res.ok) {
       notifyServerCloudListeners();
@@ -532,9 +923,90 @@ async function serverUpsertPhotos(
   reportMeta?: Record<string, unknown>
 ): Promise<ServerRequestResult> {
   if (photos.length === 0) return { ok: true, status: 200 };
-  if (serverCloudApiUnavailable) {
-    return { ok: false, status: 405, error: 'Static host (using Firestore)' };
+  await ensurePublicCloudSeedLoaded();
+
+  const nowIso = new Date().toISOString();
+  if (!publicCloudSeedMirror.photos[reportId]) {
+    publicCloudSeedMirror.photos[reportId] = {};
   }
+  const upsertedForBroadcast: Array<{ id: string; data: Record<string, unknown> }> = [];
+  for (const item of photos) {
+    if (!item || !item.id || !item.data) continue;
+    const prev = publicCloudSeedMirror.photos[reportId][item.id] ?? {};
+    const merged: Record<string, unknown> = {
+      ...prev,
+      ...item.data,
+      createdAt: prev.createdAt ?? nowIso,
+      updatedAt: nowIso,
+    };
+    publicCloudSeedMirror.photos[reportId][item.id] = merged;
+    upsertedForBroadcast.push({ id: item.id, data: merged });
+
+    if (typeof merged.dataUrl === 'string' && merged.dataUrl.length > 0) {
+      publicCloudSeedMirror.vaultPhotos[item.id] = {
+        reportId,
+        data: { ...merged, reportId },
+      };
+    } else if (publicCloudSeedMirror.vaultPhotos[item.id]) {
+      publicCloudSeedMirror.vaultPhotos[item.id] = {
+        reportId: publicCloudSeedMirror.vaultPhotos[item.id].reportId || reportId,
+        data: {
+          ...publicCloudSeedMirror.vaultPhotos[item.id].data,
+          ...item.data,
+          updatedAt: nowIso,
+        },
+      };
+    }
+  }
+
+  const allPhotoIds = Object.keys(publicCloudSeedMirror.photos[reportId]);
+  const existingReport = publicCloudSeedMirror.reports[reportId];
+  if (existingReport) {
+    const existingStats =
+      existingReport.stats &&
+      typeof existingReport.stats === 'object' &&
+      !Array.isArray(existingReport.stats)
+        ? (existingReport.stats as Record<string, unknown>)
+        : {};
+    existingReport.photoIds = allPhotoIds;
+    existingReport.stats = {
+      ...existingStats,
+      photoCount: allPhotoIds.length,
+    };
+    existingReport.updatedAt = nowIso;
+  } else if (reportMeta && typeof reportMeta === 'object') {
+    publicCloudSeedMirror.reports[reportId] = {
+      ...reportMeta,
+      photoIds: allPhotoIds,
+      stats: {
+        answered: 0,
+        yes: 0,
+        no: 0,
+        na: 0,
+        photoCount: allPhotoIds.length,
+      },
+      syncVersion: 1,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+  }
+  persistPublicCloudSeedMirror();
+
+  if (serverCloudApiUnavailable) {
+    realtimeSync.broadcastCrossTabMessage({
+      type: 'photos_updated',
+      reportId,
+      action: 'upsert',
+      sessionId: CLIENT_SESSION_ID,
+      editorName: editorName || resolveCurrentAccountActorName(),
+      updatedAt: nowIso,
+      photoIds: allPhotoIds,
+      addedPhotos: upsertedForBroadcast,
+    });
+    notifyServerCloudListeners();
+    return { ok: true, status: 200 };
+  }
+
   const hasImageData = photos.some(
     (p) => typeof p.data?.dataUrl === 'string' && p.data.dataUrl.length > 0
   );
@@ -561,11 +1033,8 @@ async function serverUpsertPhotos(
       );
       if (isStaticHostApiResponse(res)) {
         markServerCloudApiUnavailable();
-        return {
-          ok: false,
-          status: res.status,
-          error: await extractHttpErrorText(res),
-        };
+        notifyServerCloudListeners();
+        return { ok: true, status: 200 };
       }
       if (res.ok) {
         const json = (await res.json().catch(() => null)) as {
@@ -631,7 +1100,50 @@ async function serverDeletePhotos(
   editorName?: string
 ): Promise<boolean> {
   if (photoIds.length === 0) return true;
-  if (serverCloudApiUnavailable) return false;
+  await ensurePublicCloudSeedLoaded();
+
+  const bucket = publicCloudSeedMirror.photos[reportId];
+  if (bucket) {
+    for (const pid of photoIds) {
+      delete bucket[pid];
+    }
+  }
+  if (deleteFromVault) {
+    for (const pid of photoIds) {
+      delete publicCloudSeedMirror.vaultPhotos[pid];
+    }
+  }
+  const remainingPhotoIds = Object.keys(publicCloudSeedMirror.photos[reportId] ?? {});
+  const existingReport = publicCloudSeedMirror.reports[reportId];
+  if (existingReport) {
+    existingReport.photoIds = remainingPhotoIds;
+    const existingStats =
+      existingReport.stats &&
+      typeof existingReport.stats === 'object' &&
+      !Array.isArray(existingReport.stats)
+        ? (existingReport.stats as Record<string, unknown>)
+        : {};
+    existingReport.stats = {
+      ...existingStats,
+      photoCount: remainingPhotoIds.length,
+    };
+  }
+  persistPublicCloudSeedMirror();
+
+  if (serverCloudApiUnavailable) {
+    realtimeSync.broadcastCrossTabMessage({
+      type: 'photos_updated',
+      reportId,
+      action: 'delete',
+      sessionId: CLIENT_SESSION_ID,
+      editorName: editorName || resolveCurrentAccountActorName(),
+      updatedAt: new Date().toISOString(),
+      photoIds: remainingPhotoIds,
+      deletedPhotoIds: photoIds,
+    });
+    notifyServerCloudListeners();
+    return true;
+  }
   try {
     const res = await fetch(
       `/api/cloud/reports/${encodeURIComponent(reportId)}/photos`,
@@ -648,7 +1160,8 @@ async function serverDeletePhotos(
     );
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return false;
+      notifyServerCloudListeners();
+      return true;
     }
     if (res.ok) {
       if (deleteFromVault) {
@@ -666,14 +1179,22 @@ async function serverDeletePhotos(
 async function serverFetchVaultPhotos(): Promise<
   Array<{ id: string; reportId: string; data: Record<string, unknown> }>
 > {
-  if (serverCloudApiUnavailable) return [];
+  await ensurePublicCloudSeedLoaded();
+  const getMirrorVaultList = () =>
+    Object.entries(publicCloudSeedMirror.vaultPhotos).map(([id, v]) => ({
+      id,
+      reportId: v.reportId,
+      data: v.data,
+    }));
+
+  if (serverCloudApiUnavailable) return getMirrorVaultList();
   try {
     const res = await fetch('/api/cloud/vault-photos');
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return [];
+      return getMirrorVaultList();
     }
-    if (!res.ok) return [];
+    if (!res.ok) return getMirrorVaultList();
     const json = (await res.json()) as {
       photos?: Array<{
         id: string;
@@ -681,15 +1202,29 @@ async function serverFetchVaultPhotos(): Promise<
         data: Record<string, unknown>;
       }>;
     };
-    return Array.isArray(json.photos) ? json.photos : [];
+    const list = Array.isArray(json.photos) ? json.photos : [];
+    for (const item of list) {
+      if (item && item.id && item.data) {
+        publicCloudSeedMirror.vaultPhotos[item.id] = {
+          reportId: item.reportId,
+          data: item.data,
+        };
+      }
+    }
+    return getMirrorVaultList();
   } catch {
-    return [];
+    return getMirrorVaultList();
   }
 }
 
 async function serverDeleteVaultPhotos(photoIds: string[]): Promise<boolean> {
   if (photoIds.length === 0) return true;
-  if (serverCloudApiUnavailable) return false;
+  await ensurePublicCloudSeedLoaded();
+  for (const pid of photoIds) {
+    delete publicCloudSeedMirror.vaultPhotos[pid];
+  }
+  persistPublicCloudSeedMirror();
+  if (serverCloudApiUnavailable) return true;
   try {
     const res = await fetch('/api/cloud/vault-photos', {
       method: 'DELETE',
@@ -698,7 +1233,7 @@ async function serverDeleteVaultPhotos(photoIds: string[]): Promise<boolean> {
     });
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return false;
+      return true;
     }
     return res.ok;
   } catch {
@@ -711,15 +1246,31 @@ async function serverFetchPhotosForReports(
 ): Promise<
   Array<{ id: string; reportId: string; data: Record<string, unknown> }>
 > {
-  if (serverCloudApiUnavailable) return [];
+  await ensurePublicCloudSeedLoaded();
+  const getMirrorPhotos = () => {
+    const result: Array<{
+      id: string;
+      reportId: string;
+      data: Record<string, unknown>;
+    }> = [];
+    for (const rId of reportIds) {
+      const bucket = publicCloudSeedMirror.photos[rId] ?? {};
+      for (const [pId, pData] of Object.entries(bucket)) {
+        result.push({ id: pId, reportId: rId, data: pData });
+      }
+    }
+    return result;
+  };
+
+  if (serverCloudApiUnavailable) return getMirrorPhotos();
   try {
     const queryStr = reportIds.map(encodeURIComponent).join(',');
     const res = await fetch(`/api/cloud/photos?reportIds=${queryStr}`);
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return [];
+      return getMirrorPhotos();
     }
-    if (!res.ok) return [];
+    if (!res.ok) return getMirrorPhotos();
     const json = (await res.json()) as {
       photos?: Array<{
         id: string;
@@ -727,32 +1278,48 @@ async function serverFetchPhotosForReports(
         data: Record<string, unknown>;
       }>;
     };
-    return Array.isArray(json.photos) ? json.photos : [];
+    const list = Array.isArray(json.photos) ? json.photos : [];
+    for (const item of list) {
+      if (item && item.id && item.reportId && item.data) {
+        if (!publicCloudSeedMirror.photos[item.reportId]) {
+          publicCloudSeedMirror.photos[item.reportId] = {};
+        }
+        publicCloudSeedMirror.photos[item.reportId][item.id] = item.data;
+      }
+    }
+    return getMirrorPhotos();
   } catch {
-    return [];
+    return getMirrorPhotos();
   }
 }
 
 async function serverGetShareLink(
   shareId: string
 ): Promise<Record<string, unknown> | null> {
-  if (serverCloudApiUnavailable) return null;
+  await ensurePublicCloudSeedLoaded();
+  if (serverCloudApiUnavailable) {
+    return publicCloudSeedMirror.shareLinks[shareId] ?? null;
+  }
   try {
     const res = await fetch(
       `/api/cloud/share-links/${encodeURIComponent(shareId)}`
     );
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return null;
+      return publicCloudSeedMirror.shareLinks[shareId] ?? null;
     }
-    if (!res.ok) return null;
+    if (!res.ok) return publicCloudSeedMirror.shareLinks[shareId] ?? null;
     const json = (await res.json()) as {
       exists?: boolean;
       data?: Record<string, unknown> | null;
     };
-    return json.exists && json.data ? json.data : null;
+    if (json.exists && json.data) {
+      publicCloudSeedMirror.shareLinks[shareId] = json.data;
+      return json.data;
+    }
+    return publicCloudSeedMirror.shareLinks[shareId] ?? null;
   } catch {
-    return null;
+    return publicCloudSeedMirror.shareLinks[shareId] ?? null;
   }
 }
 
@@ -760,7 +1327,14 @@ async function serverUpsertShareLink(
   shareId: string,
   data: Record<string, unknown>
 ): Promise<boolean> {
-  if (serverCloudApiUnavailable) return false;
+  await ensurePublicCloudSeedLoaded();
+  publicCloudSeedMirror.shareLinks[shareId] = {
+    ...(publicCloudSeedMirror.shareLinks[shareId] ?? {}),
+    ...data,
+    updatedAt: new Date().toISOString(),
+  };
+  persistPublicCloudSeedMirror();
+  if (serverCloudApiUnavailable) return true;
   try {
     const res = await fetch(
       `/api/cloud/share-links/${encodeURIComponent(shareId)}`,
@@ -772,7 +1346,7 @@ async function serverUpsertShareLink(
     );
     if (isStaticHostApiResponse(res)) {
       markServerCloudApiUnavailable();
-      return false;
+      return true;
     }
     return res.ok;
   } catch {
@@ -1272,20 +1846,22 @@ export function subscribeToUserReports(
     }
   }, 12000);
 
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     const path = 'reports';
-    const colRef = collection(db, path);
+    const colQuery = query(collection(db, path), limit(100));
     unsubFirestore = onSnapshot(
-      colRef,
+      colQuery,
       (snapshot) => {
         if (cancelled) return;
         const nextFs = new Map<string, CloudReportSummary>();
         for (const docSnap of snapshot.docs) {
+          const raw = docSnap.data() as Record<string, unknown>;
+          publicCloudSeedMirror.reports[docSnap.id] = raw;
           nextFs.set(
             docSnap.id,
             mapDocToSummary(
               docSnap.id,
-              docSnap.data() as Record<string, unknown>,
+              raw,
               uid,
               userEmail
             )
@@ -1304,7 +1880,7 @@ export function subscribeToUserReports(
           unsubFirestore = null;
         }
         if (isQuotaExceededError(error)) {
-          markFirestoreQuotaExhausted();
+          markFirestoreReadQuotaExhausted();
           void refreshFromServer();
           return;
         }
@@ -1395,11 +1971,12 @@ export function subscribeToSharedReports(
   serverCloudListeners.add(serverListener);
   void refreshFromServer();
 
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     const path = 'reports';
     const q = query(
       collection(db, path),
-      where('sharedWithEmails', 'array-contains', lowerEmail)
+      where('sharedWithEmails', 'array-contains', lowerEmail),
+      limit(100)
     );
 
     unsubFirestore = onSnapshot(
@@ -1431,7 +2008,7 @@ export function subscribeToSharedReports(
           unsubFirestore = null;
         }
         if (isQuotaExceededError(error)) {
-          markFirestoreQuotaExhausted();
+          markFirestoreReadQuotaExhausted();
         }
         void refreshFromServer();
       }
@@ -1473,7 +2050,7 @@ export function subscribeToActiveReport(
   let unsubFirestorePhotos: (() => void) | null = null;
 
   const refreshFromServer = async () => {
-    if (cancelled || serverCloudApiUnavailable) return;
+    if (cancelled) return;
     const res = await serverFetchSingleReport(safeReportId);
     if (cancelled || !res.exists || !res.data) return;
     const summary = mapDocToSummary(safeReportId, res.data, uid, userEmail);
@@ -1488,7 +2065,7 @@ export function subscribeToActiveReport(
   };
 
   const serverListener = () => {
-    if (!realtimeSync.isConnected() && !serverCloudApiUnavailable) {
+    if (!realtimeSync.isConnected()) {
       void refreshFromServer();
     }
   };
@@ -1540,7 +2117,7 @@ export function subscribeToActiveReport(
     }
   }, 10000);
 
-  if (firestoreQuotaExhausted) {
+  if (firestoreReadQuotaExhausted) {
     void refreshFromServer();
   } else {
     const reportRef = doc(db, 'reports', safeReportId);
@@ -1577,6 +2154,7 @@ export function subscribeToActiveReport(
           return;
         }
         const rawData = snap.data() as Record<string, unknown>;
+        publicCloudSeedMirror.reports[snap.id] = rawData;
         const summary = mapDocToSummary(snap.id, rawData, uid, userEmail);
         const collaboration = mapDocToCollaboration(rawData, uid, userEmail);
         ensuredReportIds.set(`${uid}:${safeReportId}`, collaboration.ownerId);
@@ -1597,7 +2175,7 @@ export function subscribeToActiveReport(
           unsubFirestore = null;
         }
         if (isQuotaExceededError(error)) {
-          markFirestoreQuotaExhausted();
+          markFirestoreReadQuotaExhausted();
         }
         void refreshFromServer();
       }
@@ -1606,9 +2184,12 @@ export function subscribeToActiveReport(
     // Real-time Firestore photo subcollection streaming so photo uploads, caption edits,
     // and deletions broadcast live across tabs/devices even on static hosts (GitHub Pages)
     let isInitialPhotoSnapshot = true;
-    const photosColRef = collection(db, 'reports', safeReportId, 'photos');
+    const photosColQuery = query(
+      collection(db, 'reports', safeReportId, 'photos'),
+      limit(100)
+    );
     unsubFirestorePhotos = onSnapshot(
-      photosColRef,
+      photosColQuery,
       (photoSnap) => {
         if (cancelled) return;
         const changes = photoSnap.docChanges();
@@ -1693,7 +2274,7 @@ export function subscribeToActiveReport(
           unsubFirestorePhotos = null;
         }
         if (isQuotaExceededError(error)) {
-          markFirestoreQuotaExhausted();
+          markFirestoreReadQuotaExhausted();
         }
       }
     );
@@ -3078,7 +3659,7 @@ export async function loadReportWithPhotosOnline(
   const serverRes = await serverFetchSingleReport(safeReportId);
   let fsData: Record<string, unknown> | null = null;
 
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     try {
       const snap = await withFirestoreTimeout(
         getDoc(doc(db, 'reports', safeReportId)),
@@ -3087,10 +3668,11 @@ export async function loadReportWithPhotosOnline(
       );
       if (snap.exists()) {
         fsData = snap.data() as Record<string, unknown>;
+        publicCloudSeedMirror.reports[safeReportId] = fsData;
       }
     } catch (error) {
       if (isQuotaExceededError(error)) {
-        markFirestoreQuotaExhausted();
+        markFirestoreReadQuotaExhausted();
       } else if (!serverRes.exists) {
         handleFirestoreError(error, OperationType.GET, reportPath);
       }
@@ -3142,19 +3724,24 @@ export async function loadReportWithPhotosOnline(
     }
   }
 
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     try {
       const photoDocs = await withFirestoreTimeout(
-        getDocs(collection(db, photosPath)),
+        getDocs(query(collection(db, photosPath), limit(100))),
         20000,
         'Load report photos'
       );
+      if (!publicCloudSeedMirror.photos[safeReportId]) {
+        publicCloudSeedMirror.photos[safeReportId] = {};
+      }
       for (const pDoc of photoDocs.docs) {
-        ingestPhotoDoc(pDoc.id, pDoc.data() as Record<string, unknown>);
+        const pd = pDoc.data() as Record<string, unknown>;
+        publicCloudSeedMirror.photos[safeReportId][pDoc.id] = pd;
+        ingestPhotoDoc(pDoc.id, pd);
       }
     } catch (err) {
       if (isQuotaExceededError(err)) {
-        markFirestoreQuotaExhausted();
+        markFirestoreReadQuotaExhausted();
       } else if (collaboration.photoIds.length > 0) {
         const photoSnaps = await Promise.all(
           collaboration.photoIds.map(async (photoId) => {
@@ -3281,12 +3868,12 @@ export async function loadAllUserPhotosOnline(
     });
   }
 
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     const settled = await Promise.allSettled(
       reportIds.map(async (reportId) => {
         const photosPath = `reports/${reportId}/photos`;
         const snap = await withFirestoreTimeout(
-          getDocs(collection(db, photosPath)),
+          getDocs(query(collection(db, photosPath), limit(100))),
           20000,
           'Load report photos'
         );
@@ -3321,7 +3908,7 @@ export async function loadAllUserPhotosOnline(
           }
         }
       } else if (isQuotaExceededError(res.reason)) {
-        markFirestoreQuotaExhausted();
+        markFirestoreReadQuotaExhausted();
       } else {
         console.warn(
           `[PhotoVault] Could not load photos for report ${reportIds[i]}:`,
@@ -3345,6 +3932,14 @@ export function deleteReportOnline(
 ): Promise<void> {
   const safeReportId = sanitizeId(reportId, 'insp');
   return enqueueReportWrite(safeReportId, async () => {
+    const mirrorBeforeDelete = getMirrorSingleReport(safeReportId);
+    const knownMirrorPhotoIds = mirrorBeforeDelete.photos.map((p) => p.id);
+    const knownMirrorShareId =
+      typeof mirrorBeforeDelete.data?.activeShareLinkId === 'string' &&
+      mirrorBeforeDelete.data.activeShareLinkId
+        ? mirrorBeforeDelete.data.activeShareLinkId
+        : null;
+
     const serverDeleted = await serverDeleteReport(safeReportId);
     ensuredReportIds.delete(`${uid}:${safeReportId}`);
 
@@ -3354,31 +3949,34 @@ export function deleteReportOnline(
     const reportRef = doc(db, 'reports', safeReportId);
     const photosPath = `reports/${safeReportId}/photos`;
 
-    let activeShareLinkId: string | null = null;
-    try {
-      const rSnap = await getDoc(reportRef);
-      if (rSnap.exists()) {
-        const sid = rSnap.data().activeShareLinkId;
-        if (typeof sid === 'string' && sid) activeShareLinkId = sid;
-      }
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        markFirestoreQuotaExhausted();
-        return;
+    let activeShareLinkId: string | null = knownMirrorShareId;
+    if (!firestoreReadQuotaExhausted) {
+      try {
+        const rSnap = await getDoc(reportRef);
+        if (rSnap.exists()) {
+          const sid = rSnap.data().activeShareLinkId;
+          if (typeof sid === 'string' && sid) activeShareLinkId = sid;
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          markFirestoreReadQuotaExhausted();
+        }
       }
     }
 
-    let photoDocIds: string[] = [];
-    try {
-      const snap = await getDocs(collection(db, photosPath));
-      photoDocIds = snap.docs.map((d) => d.id);
-    } catch (error) {
-      if (isQuotaExceededError(error)) {
-        markFirestoreQuotaExhausted();
-        return;
-      }
-      if (!serverDeleted) {
-        handleFirestoreError(error, OperationType.DELETE, photosPath);
+    let photoDocIds: string[] = [...knownMirrorPhotoIds];
+    if (!firestoreReadQuotaExhausted) {
+      try {
+        const snap = await getDocs(query(collection(db, photosPath), limit(100)));
+        photoDocIds = Array.from(
+          new Set([...knownMirrorPhotoIds, ...snap.docs.map((d) => d.id)])
+        );
+      } catch (error) {
+        if (isQuotaExceededError(error)) {
+          markFirestoreReadQuotaExhausted();
+        } else if (!serverDeleted) {
+          handleFirestoreError(error, OperationType.DELETE, photosPath);
+        }
       }
     }
 
@@ -3481,46 +4079,75 @@ export function deletePhotosBatchOnline(
     const removedSet = new Set(safePhotoIds);
     try {
       const reportRef = doc(db, 'reports', safeReportId);
-      const reportSnap = await getDoc(reportRef);
-      if (reportSnap.exists()) {
-        const d = reportSnap.data();
-        const currentStats = d.stats ?? {
+      const mirrorReport = publicCloudSeedMirror.reports[safeReportId];
+      if (firestoreReadQuotaExhausted) {
+        const currentStats = (mirrorReport?.stats as Record<string, unknown> | undefined) ?? {
           answered: 0,
           yes: 0,
           no: 0,
           na: 0,
           photoCount: 0,
         };
-        const hasPhotoIdArray = Array.isArray(d.photoIds);
-        const remainingPhotoIds = hasPhotoIdArray
-          ? (d.photoIds as string[]).filter((id) => !removedSet.has(id))
-          : [];
-        const nextCount = hasPhotoIdArray
-          ? remainingPhotoIds.length
-          : Math.max(
-              0,
-              Number(currentStats.photoCount ?? safePhotoIds.length) -
-                safePhotoIds.length
-            );
-
-        await updateDoc(reportRef, {
-          stats: {
-            answered: Number(currentStats.answered ?? 0),
-            yes: Number(currentStats.yes ?? 0),
-            no: Number(currentStats.no ?? 0),
-            na: Number(currentStats.na ?? 0),
-            photoCount: nextCount,
+        await setDoc(
+          reportRef,
+          {
+            stats: {
+              answered: Number(currentStats.answered ?? 0),
+              yes: Number(currentStats.yes ?? 0),
+              no: Number(currentStats.no ?? 0),
+              na: Number(currentStats.na ?? 0),
+              photoCount: Math.max(0, Number(currentStats.photoCount ?? 0)),
+            },
+            photoIds: arrayRemove(...safePhotoIds),
+            lastEditedByUid: uid,
+            lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
+            lastEditedBySessionId: CLIENT_SESSION_ID,
+            updatedAt: serverTimestamp(),
           },
-          photoIds: arrayRemove(...safePhotoIds),
-          lastEditedByUid: uid,
-          lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
-          lastEditedBySessionId: CLIENT_SESSION_ID,
-          updatedAt: serverTimestamp(),
-        });
+          { merge: true }
+        );
+      } else {
+        const reportSnap = await getDoc(reportRef);
+        if (reportSnap.exists()) {
+          const d = reportSnap.data();
+          const currentStats = d.stats ?? {
+            answered: 0,
+            yes: 0,
+            no: 0,
+            na: 0,
+            photoCount: 0,
+          };
+          const hasPhotoIdArray = Array.isArray(d.photoIds);
+          const remainingPhotoIds = hasPhotoIdArray
+            ? (d.photoIds as string[]).filter((id) => !removedSet.has(id))
+            : [];
+          const nextCount = hasPhotoIdArray
+            ? remainingPhotoIds.length
+            : Math.max(
+                0,
+                Number(currentStats.photoCount ?? safePhotoIds.length) -
+                  safePhotoIds.length
+              );
+
+          await updateDoc(reportRef, {
+            stats: {
+              answered: Number(currentStats.answered ?? 0),
+              yes: Number(currentStats.yes ?? 0),
+              no: Number(currentStats.no ?? 0),
+              na: Number(currentStats.na ?? 0),
+              photoCount: nextCount,
+            },
+            photoIds: arrayRemove(...safePhotoIds),
+            lastEditedByUid: uid,
+            lastEditedByName: clampString(resolveCurrentAccountActorName(), 160),
+            lastEditedBySessionId: CLIENT_SESSION_ID,
+            updatedAt: serverTimestamp(),
+          });
+        }
       }
     } catch (statsErr) {
       if (isQuotaExceededError(statsErr)) {
-        markFirestoreQuotaExhausted();
+        markFirestoreReadQuotaExhausted();
       } else {
         console.warn('Non-fatal delete photoCount sync warning:', statsErr);
       }
@@ -3553,16 +4180,16 @@ async function resolveOwnerPhotoIdsForSharing(
 ): Promise<string[]> {
   const srv = await serverFetchSingleReport(reportId);
   const srvIds = srv.photos.map((p) => p.id);
-  if (firestoreQuotaExhausted) {
+  if (firestoreReadQuotaExhausted) {
     return sanitizePhotoIdList(srvIds);
   }
   const photosPath = `reports/${reportId}/photos`;
   try {
-    const snap = await getDocs(collection(db, photosPath));
+    const snap = await getDocs(query(collection(db, photosPath), limit(100)));
     return sanitizePhotoIdList([...srvIds, ...snap.docs.map((d) => d.id)]);
   } catch (err) {
     if (isQuotaExceededError(err)) {
-      markFirestoreQuotaExhausted();
+      markFirestoreReadQuotaExhausted();
     }
     return sanitizePhotoIdList(srvIds);
   }
@@ -3702,13 +4329,13 @@ export function createOrUpdateShareLinkOnline(
       const sharePath = `shareLinks/${shareId}`;
 
       let linkExists = false;
-      if (existingLinkId) {
+      if (existingLinkId && !firestoreReadQuotaExhausted) {
         try {
           const snap = await getDoc(shareRef);
           linkExists = snap.exists();
         } catch (err) {
           if (isQuotaExceededError(err)) {
-            markFirestoreQuotaExhausted();
+            markFirestoreReadQuotaExhausted();
           }
           linkExists = false;
         }
@@ -3723,22 +4350,30 @@ export function createOrUpdateShareLinkOnline(
             updatedAt: serverTimestamp(),
           });
         } else {
-          batch.set(shareRef, {
-            ...plainShareData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          batch.set(
+            shareRef,
+            {
+              ...plainShareData,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            },
+            { merge: true }
+          );
         }
 
-        batch.update(reportRef, {
-          ownerName: safeOwnerName,
-          sharedWithEmails: cleanShared,
-          editorEmails: cleanEditors,
-          activeShareLinkId: shareId,
-          activeShareRole: role,
-          photoIds,
-          updatedAt: serverTimestamp(),
-        });
+        batch.set(
+          reportRef,
+          {
+            ownerName: safeOwnerName,
+            sharedWithEmails: cleanShared,
+            editorEmails: cleanEditors,
+            activeShareLinkId: shareId,
+            activeShareRole: role,
+            photoIds,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
 
         try {
           await batch.commit();
@@ -3824,7 +4459,7 @@ export async function getShareLinkPreviewOnline(
   const path = `shareLinks/${shareId}`;
 
   const srv = await serverGetShareLink(shareId);
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     try {
       const snap = await getDoc(doc(db, 'shareLinks', shareId));
       if (snap.exists()) {
@@ -3844,7 +4479,7 @@ export async function getShareLinkPreviewOnline(
       }
     } catch (error) {
       if (isQuotaExceededError(error)) {
-        markFirestoreQuotaExhausted();
+        markFirestoreReadQuotaExhausted();
       } else if (!srv) {
         handleFirestoreError(error, OperationType.GET, path);
       }
@@ -3905,18 +4540,20 @@ export async function claimShareLinkOnline(
     const reportPath = `reports/${preview.reportId}`;
     const reportRef = doc(db, 'reports', preview.reportId);
 
-    try {
-      const existingSnap = await getDoc(reportRef);
-      if (existingSnap.exists()) {
-        return {
-          reportId: preview.reportId,
-          role: preview.role,
-          alreadyMember: true,
-        };
-      }
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        markFirestoreQuotaExhausted();
+    if (!firestoreReadQuotaExhausted) {
+      try {
+        const existingSnap = await getDoc(reportRef);
+        if (existingSnap.exists()) {
+          return {
+            reportId: preview.reportId,
+            role: preview.role,
+            alreadyMember: true,
+          };
+        }
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          markFirestoreReadQuotaExhausted();
+        }
       }
     }
 
@@ -4403,7 +5040,14 @@ export async function saveChecklistHistoryOnline(
     snapshotSignOffs,
   };
 
-  let serverOk = false;
+  await ensurePublicCloudSeedLoaded();
+  if (!publicCloudSeedMirror.history[safeReportId]) {
+    publicCloudSeedMirror.history[safeReportId] = {};
+  }
+  publicCloudSeedMirror.history[safeReportId][safeEntryId] = payloadEntry;
+  persistPublicCloudSeedMirror();
+
+  let serverOk = serverCloudApiUnavailable;
   if (!serverCloudApiUnavailable) {
     try {
       const res = await fetch(
@@ -4416,6 +5060,7 @@ export async function saveChecklistHistoryOnline(
       );
       if (isStaticHostApiResponse(res)) {
         markServerCloudApiUnavailable();
+        serverOk = true;
       } else {
         serverOk = res.ok;
       }
@@ -4568,9 +5213,21 @@ export async function loadChecklistHistoryOnline(
   vaultPhotos: StoredPhotoRecord[],
   fallbackSignOffs: InspectionReport['signOffs']
 ): Promise<ChecklistHistoryEntry[]> {
+  await ensurePublicCloudSeedLoaded();
   const safeReportId = sanitizeId(reportId, 'insp');
   const photoById = new Map(vaultPhotos.map((p) => [p.id, p]));
   const byId = new Map<string, ChecklistHistoryEntry>();
+
+  const seedBucket = publicCloudSeedMirror.history[safeReportId] ?? {};
+  for (const [hId, raw] of Object.entries(seedBucket)) {
+    const entry = mapRawHistoryRecordToEntry(
+      { ...raw, id: raw.id || hId },
+      safeReportId,
+      photoById,
+      fallbackSignOffs
+    );
+    byId.set(entry.id, entry);
+  }
 
   if (!serverCloudApiUnavailable) {
     try {
@@ -4584,6 +5241,9 @@ export async function loadChecklistHistoryOnline(
           history?: Array<Record<string, unknown>>;
         };
         const rawList = Array.isArray(json.history) ? json.history : [];
+        if (!publicCloudSeedMirror.history[safeReportId]) {
+          publicCloudSeedMirror.history[safeReportId] = {};
+        }
         for (const raw of rawList) {
           const entry = mapRawHistoryRecordToEntry(
             raw,
@@ -4591,6 +5251,7 @@ export async function loadChecklistHistoryOnline(
             photoById,
             fallbackSignOffs
           );
+          publicCloudSeedMirror.history[safeReportId][entry.id] = raw;
           byId.set(entry.id, entry);
         }
       }
@@ -4599,14 +5260,20 @@ export async function loadChecklistHistoryOnline(
     }
   }
 
-  if (!firestoreQuotaExhausted) {
+  if (!firestoreReadQuotaExhausted) {
     try {
-      const colRef = collection(db, 'reports', safeReportId, 'history');
+      const colQuery = query(
+        collection(db, 'reports', safeReportId, 'history'),
+        limit(100)
+      );
       const snap = await withFirestoreTimeout(
-        getDocs(colRef),
+        getDocs(colQuery),
         12000,
         'Load checklist history'
       );
+      if (!publicCloudSeedMirror.history[safeReportId]) {
+        publicCloudSeedMirror.history[safeReportId] = {};
+      }
       for (const docSnap of snap.docs) {
         const raw = docSnap.data() as Record<string, unknown>;
         const entry = mapRawHistoryRecordToEntry(
@@ -4615,11 +5282,12 @@ export async function loadChecklistHistoryOnline(
           photoById,
           fallbackSignOffs
         );
+        publicCloudSeedMirror.history[safeReportId][entry.id] = raw;
         byId.set(entry.id, entry);
       }
     } catch (err) {
       if (isQuotaExceededError(err)) {
-        markFirestoreQuotaExhausted();
+        markFirestoreReadQuotaExhausted();
       }
     }
   }
